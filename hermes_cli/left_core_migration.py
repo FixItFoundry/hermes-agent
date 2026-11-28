@@ -57,6 +57,38 @@ logger = logging.getLogger(__name__)
 LEFT_CORE_TERMINAL_KEYS = {"terminal.singularity_image": "TERMINAL_SINGULARITY_IMAGE"}
 
 
+def _host_isolated(home: Path) -> bool:
+    """*home*'s effective ``plugins.isolation`` (managed overlay applied, as the loader reads it) is ``host``."""
+    from gateway import config_loader
+    from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
+    try:
+        config = config_loader.read_yaml_layers(home)
+    except Exception:  # malformed config.yaml: the loader still applies the administrator's overlay
+        logger.debug("left-core: unreadable config for %s", home, exc_info=True)
+        from hermes_cli.managed_scope import apply_managed_overlay
+        config = apply_managed_overlay({})
+    return isolation_mode(config) == ISOLATION_HOST
+
+
+def _isolation_remedy() -> str:
+    """What restores in-process loading: the user's own setting, or the administrator's when it is pinned."""
+    from hermes_cli.managed_scope import is_key_managed
+    if is_key_managed("plugins.isolation"):
+        return "your administrator pins plugins.isolation: host (managed config), so ask them to allow in_process"
+    return "set plugins.isolation: in_process to keep it"
+
+
+def _isolation_notice(lost: str) -> Callable[..., str]:
+    """Core ran its bundled plugins in-process under ``plugins.isolation: host``; a catalog plugin runs in the
+    profile's plugin host, where *lost* is not available. Said on every migration outcome, never weakened
+    away: the profile chose to keep non-bundled code out of the Hermes process."""
+    def notice(home: Path, *, process_env: bool = False) -> str:
+        if not _host_isolated(home):
+            return ""
+        return f"This profile runs with plugins.isolation: host, where {lost}; {_isolation_remedy()}."
+    return notice
+
+
 def _read_config(home: Path) -> dict:
     from hermes_cli.config_backend import read_config_doc
     try:
@@ -79,7 +111,12 @@ def platform_configured_on(home: Path, name: str) -> bool:
     (:func:`_merged_platform_block`), so the last explicit ``enabled`` wins. A stored token with no
     ``enabled`` anywhere counts too. Env credentials are the caller's to check. Read-only; works before
     the platform's plugin loads."""
-    block = _merged_platform_block(home, name)
+    return _block_on(_merged_platform_block(home, name))
+
+
+def _block_on(block: Optional[dict]) -> bool:
+    """A merged block (:func:`_merged_platform_block`) turns its platform on: ``enabled``, or a stored token
+    with no ``enabled`` anywhere."""
     if block is None:
         return False
     platform = _platform_config(block)
@@ -161,7 +198,7 @@ def platform_in_use(platform: str, *, plugin_keys: tuple[str, ...] = (),
         block = _merged_platform_block(home, platform)
         if block is not None and "enabled" in block and not _platform_config(block).enabled:
             return tools_selected(home)
-        if platform_configured_on(home, platform):
+        if _block_on(block):
             return True
         extra = _platform_config(block).extra if block is not None else {}
 
@@ -181,6 +218,55 @@ yuanbao_in_use = platform_in_use(
     "yuanbao", plugin_keys=("platforms/yuanbao", "yuanbao-platform"),
     cred_sets=((("app_id", "YUANBAO_APP_ID", "YUANBAO_APP_KEY"), ("app_secret", "YUANBAO_APP_SECRET")),),
     toolsets=("yuanbao", "hermes-yuanbao"))
+
+# Weixin, read the way core's gateway ran it (hermes-weixin carried only core tools, so no toolset counts):
+# the adapter was created for the platform when enabled, and connected when it had an account and a token.
+# Enabled: ``enabled: true`` in a block, either of WEIXIN_TOKEN / WEIXIN_ACCOUNT_ID in env (the EnvCred row
+# took ANY of them), or account_id + token in the block's extra (the enable pass's is_connected probe saw
+# only extra and env); an ``enabled`` key in config.yaml vetoed the env/probe enables, gateway.json's did not.
+# Token at connect: the block's token, extra, env, else the QR login's weixin/accounts/<account_id>.json.
+# Send-only: with the platform off or absent, core's send_message (cron delivery included) still sent with
+# WEIXIN_TOKEN + WEIXIN_ACCOUNT_ID from env; the plugin serves that home the same way, adapter still off.
+_WEIXIN_PLUGIN_KEYS = ("platforms/weixin", "weixin-platform")
+
+
+def _weixin_saved_token(home: Path, account: str) -> str:
+    import json
+    if not account or "/" in account or "\\" in account or account.startswith("."):
+        return ""
+    try:
+        saved = json.loads((home / "weixin" / "accounts" / f"{account}.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    return str(saved.get("token") or "").strip() if isinstance(saved, dict) else ""
+
+
+def weixin_in_use(home: Path, *, process_env: bool = False) -> bool:
+    if _plugins_listed(home, _WEIXIN_PLUGIN_KEYS)[1]:
+        return False
+    block = _merged_platform_block(home, "weixin") or {}
+    platform = _platform_config(block)
+    extra = platform.extra
+
+    def env(name: str) -> str:
+        return _home_env(home, name, process_env=process_env)
+    if env("WEIXIN_TOKEN") and env("WEIXIN_ACCOUNT_ID"):
+        return True
+    root = _read_config(home).get("weixin")
+    explicit = bool(extra.get("_enabled_explicit")) or (isinstance(root, dict) and "enabled" in root)
+    account = str(extra.get("account_id") or "").strip() or env("WEIXIN_ACCOUNT_ID")
+    token = str(platform.token or extra.get("token") or "").strip() or env("WEIXIN_TOKEN")
+    enabled = platform.enabled or (not explicit and (
+        bool(env("WEIXIN_TOKEN") or env("WEIXIN_ACCOUNT_ID")) or bool(account and str(extra.get("token") or "").strip())))
+    return enabled and bool(account) and bool(token or _weixin_saved_token(home, account))
+
+
+def _weixin_notice(home: Path, *, process_env: bool = False) -> str:
+    # Core's adapter ignored a bare ``weixin`` in plugins.disabled; the catalog plugin does not. The install's
+    # enable purges the entry from the user's list, so this fires only when it survived (a managed overlay pin).
+    if plugin_present("weixin", home) and _plugins_listed(home, ("weixin",))[1]:
+        return "plugins.disabled lists 'weixin', which now turns Weixin off; remove it to keep using Weixin."
+    return ""
 
 
 # DingTalk: core's ``_is_connected`` / env gate needed Client ID + Client Secret (block ``extra`` or env). Its
@@ -327,6 +413,33 @@ def langfuse_in_use(home: Path, *, process_env: bool = False) -> bool:
     """What made core trace to Langfuse for *home*: the bundled ``observability/langfuse`` selected
     (:func:`_bundled_plugin_selected`). The plugin was opt-in, so keys in ``.env`` alone are not use."""
     return _bundled_plugin_selected(home, "langfuse")
+
+
+def google_meet_in_use(home: Path, *, process_env: bool = False) -> bool:
+    """What made core run Google Meet for *home*: ``google_meet`` (the bundled key and manifest name, the
+    only spellings core's loader matched) in ``plugins.enabled``, with no spelling of it in
+    ``plugins.disabled``. The plugin was opt-in, so its keys or a saved login alone are not use."""
+    return _plugins_listed(home, ("google_meet",))[0] and not _plugin_lists(home, "google-meet")[1]
+
+
+def teams_pipeline_selected(home: Path) -> Optional[bool]:
+    """Whether *home* enables the Teams meeting pipeline (:func:`teams_pipeline_in_use`), or ``None`` when its
+    config does not read cleanly right now (a half-saved edit): the caller keeps its last answer, as the
+    gateway keeps its last good config."""
+    from gateway import config_loader
+    try:
+        config_loader.read_yaml_layers(home)
+    except Exception:  # whatever the reader raises on a bad file: this answer is "unknown", not "off"
+        logger.debug("left-core: unreadable config for %s; keeping the last pipeline decision", home, exc_info=True)
+        return None
+    return teams_pipeline_in_use(home)
+
+
+def teams_pipeline_in_use(home: Path, *, process_env: bool = False) -> bool:
+    """What made core run the Teams meeting pipeline for *home*: the bundled ``teams_pipeline`` selected
+    (:func:`_bundled_plugin_selected`; core's gateway wiring also accepted ``teams-pipeline``). The plugin was
+    opt-in, so ``MSGRAPH_*`` credentials or a ``meeting_pipeline`` block alone are not use."""
+    return _bundled_plugin_selected(home, "teams-pipeline")
 
 
 def singularity_in_use(home: Path, *, process_env: bool = False) -> bool:
@@ -724,6 +837,24 @@ LEFT_CORE: tuple[LeftCoreFeature, ...] = (
         plugin_key="observability/langfuse",
     ),
     LeftCoreFeature(
+        # HERMES_MEET_REALTIME_KEY stays on local_env_policy's static secret list, as core had it.
+        plugin="google-meet", label="Google Meet", in_use=google_meet_in_use, plugin_key="google_meet",
+        unchanged="the meet_* tools, `hermes meet`, HERMES_MEET_* settings and your meeting files are unchanged; "
+                  "the plugin is now `google-meet` (was google_meet)",
+        command="meet", notice=_isolation_notice("the meet_* tools work but `hermes meet` is not available"),
+    ),
+    LeftCoreFeature(
+        # MSGRAPH_CLIENT_SECRET / MSGRAPH_WEBHOOK_CLIENT_STATE stay on local_env_policy's static secret list.
+        plugin="teams-pipeline", label="Teams meeting pipeline", in_use=teams_pipeline_in_use,
+        plugin_key="teams_pipeline",
+        unchanged="`hermes teams-pipeline`, MSGRAPH_* settings, platforms.teams.extra.meeting_pipeline and "
+                  "teams_pipeline_store.json are unchanged; the plugin is now `teams-pipeline` (was teams_pipeline)",
+        command="teams-pipeline",
+        notice=_isolation_notice("the plugin cannot attach to the msgraph_webhook platform (platform handlers "
+                                 "run only in-process), so Teams meeting notifications are not processed and "
+                                 "`hermes teams-pipeline` is not available"),
+    ),
+    LeftCoreFeature(
         # MCP clients that launch `hermes mcp serve` are configured outside Hermes, so no home shows the
         # feature in use: nothing installs automatically, and the old spelling prints where it went.
         plugin="mcp-serve", label="Hermes as an MCP server", in_use=lambda home, **_: False,
@@ -811,6 +942,17 @@ LEFT_CORE: tuple[LeftCoreFeature, ...] = (
         platform="wecom_callback", enable_env=("WECOM_CALLBACK_CORP_ID", "WECOM_CALLBACK_CORP_SECRET"),
         notice=_wecom_notice, left_at=55, labs=True,
     ),
+    LeftCoreFeature(
+        plugin="weixin", label="Weixin", in_use=weixin_in_use, plugin_key="platforms/weixin",
+        plugin_names=("weixin-platform",),
+        unchanged="WEIXIN_* settings, platforms.weixin, WEIXIN_HOME_CHANNEL, the QR-login account files and "
+                  "`hermes gateway setup` are unchanged",
+        secret_env=("WEIXIN_TOKEN",),
+        private_env=("WEIXIN_ACCOUNT_ID", "WEIXIN_ALLOWED_USERS", "WEIXIN_ALLOW_ALL_USERS", "WEIXIN_BASE_URL",
+                     "WEIXIN_CDN_BASE_URL", "WEIXIN_DM_POLICY", "WEIXIN_GROUP_ALLOWED_USERS", "WEIXIN_GROUP_POLICY",
+                     "WEIXIN_HOME_CHANNEL", "WEIXIN_HOME_CHANNEL_NAME", "WEIXIN_SPLIT_MULTILINE_MESSAGES"),
+        platform="weixin", enable_env=("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN"), notice=_weixin_notice,
+    ),
 )
 
 
@@ -832,16 +974,35 @@ def _install_sentence(feature: LeftCoreFeature, home: Optional[Path] = None) -> 
             f"`{_install_command(feature.plugin, Path(home or get_hermes_home()))}`")
 
 
+def _platform_feature(platform: str) -> Optional[LeftCoreFeature]:
+    return next((f for f in LEFT_CORE if f.platform and f.platform == platform), None)
+
+
+def _install_in_flight() -> bool:
+    """Another live process holds the installer lock now (the detached default-plugin child an upgrade starts)."""
+    from hermes_cli.default_plugins import _pass_in_flight
+    from pm.environments import dependency_home_root
+    return _pass_in_flight(Path(dependency_home_root()))
+
+
 def platform_install_hint(platform: str, home: Optional[Path] = None) -> str:
     """For an unknown platform name that left core: the sentence that names its install command for
-    *home* (default: the active home; its enable command when installed but off), else ``""``. Appended to
-    "unknown platform" errors (``send_message``, cron delivery). Reads *home*'s files only, never its secrets,
-    so a caller on the event loop passes the routed profile's home instead of entering its runtime scope."""
+    *home* (default: the active home; its enable command when installed but off; while another process is
+    installing plugins and the plugin is not there yet, that it is being installed and to retry), else ``""``.
+    Appended to "unknown platform" errors (``send_message``, cron delivery). Reads *home*'s files only, never
+    its secrets, so a caller on the event loop passes the routed profile's home instead of entering its
+    runtime scope."""
     from hermes_constants import get_hermes_home
-    feature = next((f for f in LEFT_CORE if f.platform and f.platform == platform), None)
+    feature = _platform_feature(platform)
+    if feature is None:
+        return ""
     home = Path(home or get_hermes_home())
-    if feature is None or not plugin_present(feature.plugin, home):
-        return f". {_install_sentence(feature, home)}" if feature else ""
+    # Before the installed-but-off branch: a tree an install still running placed is not yet enabled.
+    if _install_in_flight() and not _installed_for_good(home, feature.plugin):
+        return (f". {feature.label} moved out of core into the '{feature.plugin}' plugin; another Hermes "
+                "process is installing plugins right now: retry in a minute, once it finishes")
+    if not plugin_present(feature.plugin, home):
+        return f". {_install_sentence(feature, home)}"
     install = _install_command(feature.plugin, home)
     enabled, disabled = _plugin_lists(home, feature.plugin)
     if enabled and not disabled:
@@ -978,6 +1139,14 @@ def legacy_plugin_alias(name: str) -> str:
     return next((f.plugin for f in LEFT_CORE if f.plugin_key and name in (f.plugin_key, *f.plugin_names)), "")
 
 
+def retired_platform_keys() -> dict[str, str]:
+    """``platforms`` map keys a platform that left core was configured under as a bundled plugin: its
+    manifest ``name:`` (``weixin-platform``) -> its directory (``weixin``), the platform its catalog plugin
+    registers. ``Platform._missing_`` resolved those keys while the bundled plugin shipped."""
+    return {name: f.plugin_key.split("/", 1)[1] for f in LEFT_CORE
+            if f.platform and f.plugin_key.startswith("platforms/") for name in f.plugin_names}
+
+
 def legacy_plugin_keys(plugin: str) -> set[str]:
     """Bundled keys that now name catalog *plugin* (inverse of :func:`legacy_plugin_alias`)."""
     return {key for f in LEFT_CORE if f.plugin_key and f.plugin == plugin for key in (f.plugin_key, *f.plugin_names)}
@@ -1014,6 +1183,10 @@ def moved_command_hint(prog: str, value: str, action: str = "") -> str:
         return (f"{feature.label} moved out of core into the '{feature.plugin}' plugin: `{old}` is now "
                 f"`hermes {value} {action or 'login'}`.{get}")
     label = f"`hermes {value}`" if value in feature.old_cli else feature.label
+    if plugin_present(feature.plugin, home) and _host_isolated(home):
+        # The plugin loads in the plugin host, which registers no CLI commands: enabling changes nothing.
+        return (f"{label} moved out of core into the '{feature.plugin}' plugin, whose commands are not available "
+                f"with plugins.isolation: host; {_isolation_remedy()}.")
     return f"{label} moved out of core into the '{feature.plugin}' plugin, which is not loaded.{get}"
 
 
@@ -1151,12 +1324,23 @@ def _placed(home: Path, plugin: str) -> Path:
     return home / "cache" / f"left-core.placed-{plugin}"
 
 
+def _placed_copy_removed(home: Path, plugin: str) -> bool:
+    """An automatic install (this migrator's or ``default_plugins``') left *plugin*'s tree with its enable refused
+    (its placed marker), and the tree is gone: the user removed it, which sticks as it does after a finished install.
+    ``default_plugins`` clears both markers before it discards such a tree itself."""
+    from hermes_cli.default_plugins import placed_marker
+    return not plugin_present(plugin, home) and (_placed(home, plugin).exists() or placed_marker(home, plugin).exists())
+
+
 def _installed_for_good(home: Path, plugin: str) -> bool:
-    """*plugin* is in *home* to stay: on disk, and not just the tree a refused automatic enable left that
-    nobody enabled or disabled since (that one is owed, and the next attempt enables it in place)."""
+    """*plugin* is in *home* to stay: on disk, and not just the tree a refused or interrupted automatic install
+    (this migrator's or ``default_plugins``') left that nobody enabled or disabled since (that one is owed, and
+    the next attempt enables it in place)."""
+    from hermes_cli.default_plugins import left_unfinished
     if not plugin_present(plugin, home):
         return False
-    return not _placed(home, plugin).exists() or any(_tree_lists(home, plugin))
+    owed = _placed(home, plugin).exists() or left_unfinished(home, plugin)
+    return not owed or any(_tree_lists(home, plugin))
 
 
 def _core_carried(feature: LeftCoreFeature, selection: list) -> bool:
@@ -1322,16 +1506,17 @@ def _stamp_created(home: Path, config: dict) -> None:
 
 
 def _pending(home: Path, *, say: Callable[[str], None], process_env: bool = False,
-             backoff: bool = False) -> list[LeftCoreFeature]:
+             backoff: bool = False, rows: tuple[LeftCoreFeature, ...] = ()) -> list[LeftCoreFeature]:
     """Rows *home* uses whose plugin it never had and that the catalog ships (a catalog miss is
     reported through *say*). Converts the toolset scope of every row *home* uses once
     (:func:`_record_migration`), installed or not; a row whose scope cannot be recorded is
     reported and skipped, never installed unscoped. A row marked installed is done for good.
-    *backoff* (startup) skips a row whose last attempt failed recently, before any network."""
+    *backoff* (startup) skips a row whose last attempt failed recently, before any network. *rows* limits
+    the pass to those rows (default every row)."""
     from hermes_cli.memory_provider_migration import catalog_source
     out = []
     told: set[str] = set()
-    for feature in LEFT_CORE:
+    for feature in rows or LEFT_CORE:
         config = _read_config(home)
         if _marked(config, _INSTALLED_KEY, feature) or any(f.plugin == feature.plugin for f in out):
             continue  # one install per plugin: two rows may name the same one
@@ -1354,7 +1539,7 @@ def _pending(home: Path, *, say: Callable[[str], None], process_env: bool = Fals
                 f"toolset selection could not be kept ({exc}). Check `hermes tools`"
                 + ("." if present else f" and run `{_install_command(feature.plugin, home)}`."))
             continue
-        if present or placed_by_default:
+        if present or placed_by_default or _placed_copy_removed(home, feature.plugin):
             continue
         if backoff and _failed_recently(home, feature.plugin):
             logger.info("%s plugin install failed recently for %s; retrying later or on `hermes update`",
@@ -1451,6 +1636,12 @@ def _install_one(home: Path, feature: LeftCoreFeature, *, install: Callable[[str
                 from hermes_cli.plugins_activation import activate_plugin_now
                 activate_plugin_now(feature.plugin)
                 return True
+            # Rechecked under the lock: the default installer may have placed this plugin while we waited and the
+            # user removed it since; its one automatic install is spent, so a removal stays a removal.
+            if _marked(_read_config(home), _DEFAULT_INSTALLED_KEY, feature):
+                logger.info("%s: the '%s' plugin was installed for %s by the default installer and since removed; "
+                            "not reinstalling it", feature.label, feature.plugin, home)
+                return False
             return _install_locked(home, feature, install=install, say=say, process_env=process_env)
     except TimeoutError:  # never stamped a failure: nothing was tried
         say(_noticed(f"  ⚠ {feature.label}: another Hermes process is still installing plugins, so the "
@@ -1467,7 +1658,9 @@ def _install_locked(home: Path, feature: LeftCoreFeature, *, install: Callable[[
         result = {"ok": False, "error": str(exc)}
     default = _ships_by_default(feature)
     if result.get("ok"):
+        from hermes_cli.default_plugins import forget_unfinished
         _placed(home, feature.plugin).unlink(missing_ok=True)
+        forget_unfinished(home, feature.plugin)  # under the installer lock: an interrupted default install of it is done
         _record_installed(home, feature)
         if result.get("kept_disabled"):
             say(_noticed(f"  ⚠ {feature.label}: installed the '{feature.plugin}' plugin from the catalog "
@@ -1543,6 +1736,8 @@ def migrate_all_homes(*, say: Callable[[str], None] = print) -> list[str]:
                                     process_env=launched(home)):
                         installed.append(feature.plugin)
                         continue
+                    if _marked(_read_config(home), _DEFAULT_INSTALLED_KEY, feature):
+                        continue  # placed by the default installer and removed since: skipped, not failed
                     rest = homes[index + 1:]
                     if rest:
                         say(f"  ⚠ The '{feature.plugin}' plugin was not installed for "
@@ -1693,6 +1888,54 @@ def _attempt(home: Path, *, deliver: Callable[[str], None], gateway_start: bool,
     except Exception as exc:  # never take agent/gateway start down
         logger.warning("left-core plugin migration failed: %s", exc, exc_info=True)
         return []
+
+
+def recover_for_platform(name: Optional[str]) -> None:
+    """``hermes send --to <name>``, a platform a left-core plugin ships, in a home that uses it: make that one
+    plugin ready in this invocation before the target resolves. Nothing waits for a plugin that is ready or
+    disabled (a ready plugin outranks a leftover ``installing`` marker). One the default-plugin child is placing right
+    now (its ``installing`` marker) is waited for on
+    the installer lock (bounded, :func:`startup_lock_wait`), then rechecked; one still owed (:func:`_pending` for this row
+    only: never over a removal) is installed through :func:`_install_one`, which takes the same lock and
+    rechecks under it. Starts no adapter (the send resolves its config as before). Outcomes print to stderr,
+    an unreadable installer lock included, so ``hermes send --json`` still prints the send's own JSON result."""
+    from hermes_constants import get_hermes_home
+    feature = _platform_feature(str(name or "").strip().lower())
+    home = Path(get_hermes_home())
+    if feature is None or _installs_held.get() or not feature_in_use(feature, home, process_env=True):
+        return
+    if _plugin_lists(home, feature.plugin)[1]:
+        return  # disabled: the send's own error says so
+
+    def say(message: str) -> None:
+        print(message, file=sys.stderr)
+    try:
+        _recover_platform_plugin(home, feature, say=say)
+    except OSError as exc:  # the shared installer lock or its cache dir is unreadable: the send still answers
+        say(f"  ⚠ {feature.label}: could not check on the '{feature.plugin}' plugin install ({exc}); "
+            "sending without it.")
+
+
+def _recover_platform_plugin(home: Path, feature: LeftCoreFeature, *, say: Callable[[str], None]) -> None:
+    """:func:`recover_for_platform`'s wait-then-install for one row; ``OSError`` from the installer lock
+    propagates to the caller."""
+    from hermes_cli.default_plugins import installer_lock, installing_marker
+    if installing_marker(home, feature.plugin).exists() and not _installed_for_good(home, feature.plugin):
+        try:
+            with installer_lock(startup_lock_wait(gateway_start=False)):
+                pass  # the lock only says that installer stopped: the recheck below says whether it placed it
+        except TimeoutError:
+            say("  ⚠ Another Hermes process is installing plugins right now; retry in a minute, once it finishes.")
+            return
+    if not _pending(home, say=say, process_env=True, backoff=True, rows=(feature,)):
+        return  # ready, removed after its install, or backed off
+    from pm.install import lazy_installs_allowed
+    if not lazy_installs_allowed():
+        say(f"  ⚠ {feature.label}: security.allow_lazy_installs is off, so Hermes did not fetch its "
+            f"'{feature.plugin}' plugin: run `{_install_command(feature.plugin, home)}`.")
+        return
+    _install_one(home, feature, install=_install_into(home, consent=True), say=say, process_env=True,
+                 wait=startup_lock_wait(gateway_start=False))
 
 
 def recover_for_command(name: Optional[str]) -> None:

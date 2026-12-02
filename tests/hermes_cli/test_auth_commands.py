@@ -968,7 +968,35 @@ def test_auth_remove_builtin_pool_beside_same_named_custom_provider(tmp_path, mo
     assert not payload["credential_pool"].get("fireworks")
     assert payload["credential_pool"]["custom:fireworks"][0]["id"] == "c1"
     assert "FIREWORKS_API_KEY" not in (hermes_home / ".env").read_text(encoding="utf-8-sig")
-    assert "still reads it" not in capsys.readouterr().out
+    output = capsys.readouterr()
+    assert "still reads it" not in output.out
+    # The built-in wins silently otherwise: a proxy key typed as `Fireworks` would go to fireworks.ai.
+    assert "use custom:fireworks for the custom provider" in output.err
+
+
+@pytest.mark.parametrize(("custom_config", "reach"), [
+    ("custom_providers:\n  - name: OpenRouter\n    base_url: http://127.0.0.1:9/v1\n", "use custom:openrouter for"),
+    # A `providers:` key that is itself a built-in alias can't be typed; its legacy `custom:<name>` pool
+    # is what the runtime still reads, so that is the spelling to recommend (never "rename").
+    ("providers:\n  or:\n    name: OpenRouter\n    base_url: http://127.0.0.1:9/v1\n", "use custom:openrouter for")])
+def test_auth_add_builtin_name_shared_with_a_custom_provider_names_the_custom_spelling(
+        tmp_path, monkeypatch, capsys, custom_config, reach):
+    """`auth add OpenRouter` keeps the built-in, but says how to reach the same-named custom provider,
+    so a proxy key isn't silently sent to openrouter.ai."""
+    hermes_home = tmp_path / "hermes"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    _write_auth_store(tmp_path, {"version": 1, "providers": {}})
+    (hermes_home / "config.yaml").write_text(custom_config)
+
+    from hermes_cli.main import main
+
+    monkeypatch.setattr(sys, "argv", ["hermes", "auth", "add", "OpenRouter", "--api-key", "sk-proxy", "--label", "p"])
+    main()
+
+    pools = json.loads((hermes_home / "auth.json").read_text(encoding="utf-8"))["credential_pool"]
+    assert [row["label"] for row in pools["openrouter"]] == ["p"]
+    assert f'"OpenRouter" is the built-in openrouter provider; {reach}' in capsys.readouterr().err
 
 
 def test_interactive_remove_prefers_exact_stored_alias_pool(tmp_path, monkeypatch):
@@ -1108,7 +1136,7 @@ def test_logout_resets_codex_config_when_auth_state_already_cleared(tmp_path, mo
     # A custom provider named like a built-in must not retarget the logout onto `custom:<name>`.
     ("anthropic", "anthropic", "Anthropic"), ("openai-codex", "openai-codex", "OpenAI Codex")])
 def test_auth_logout_clears_the_provider_auth_add_accepts_under_that_name(
-        tmp_path, monkeypatch, typed, provider, custom_name):
+        tmp_path, monkeypatch, capsys, typed, provider, custom_name):
     """`hermes auth logout` takes the same spellings as `auth add`/`status` and clears the login it names."""
     hermes_home = tmp_path / "hermes"
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
@@ -1128,6 +1156,7 @@ def test_auth_logout_clears_the_provider_auth_add_accepts_under_that_name(
     store = _load_auth_store()
     assert provider not in store.get("providers", {})
     assert store.get("active_provider") is None
+    assert ("for the custom provider of the same name" in capsys.readouterr().err) == bool(custom_name)
 
 
 def test_unsuppress_credential_source_clears_marker(tmp_path, monkeypatch):

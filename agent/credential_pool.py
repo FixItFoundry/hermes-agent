@@ -5,7 +5,7 @@ from __future__ import annotations
 from agent.credential_pool_admin import CredentialPoolAdminMixin
 from agent.credential_pool_model_cooldowns import CredentialPoolModelCooldownMixin, model_cooldown_until
 from agent.credential_pool_errors import _normalize_error_context, redact_error_text
-from agent.credential_pool_selection import CredentialPoolSelectionMixin, seen_in_store
+from agent.credential_pool_selection import CredentialPoolSelectionMixin, persisted_row, seen_in_store
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
 
 import contextlib
@@ -43,8 +43,7 @@ from hermes_cli.auth import (
     _load_auth_store,
     _load_provider_state,
     _load_provider_state_with_source,
-    _resolve_kimi_base_url,
-    _resolve_zai_base_url,
+    resolve_provider_base_url,
     _same_path,
     _save_auth_store,
     _save_provider_state,
@@ -1239,11 +1238,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         if is_anthropic and is_borrowed_credential_source(entry.source, self.provider):
             return entry
         try:
-            persisted = next(
-                (p for p in read_credential_pool(self.provider) if isinstance(p, dict) and p.get("id") == entry.id),
-                None,
-            )
-            if not isinstance(persisted, dict):
+            persisted = persisted_row(read_credential_pool(self.provider), entry.id)
+            if not persisted:
                 return entry
             disk_pair = auth_mod._credential_token_pair(persisted)
             live = self._find(lambda e: e.id == entry.id) or entry  # ``entry`` may predate a sibling thread's save
@@ -1295,6 +1291,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         try:
             with _auth_store_lock():
                 state = _load_provider_state(_load_auth_store(), self.provider)
+                persisted = persisted_row(read_credential_pool(self.provider), entry.id)
             tokens = state.get("tokens") if isinstance(state, dict) else None
             if not isinstance(tokens, dict):
                 return entry
@@ -1338,10 +1335,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                     "Pool entry %s: syncing %s tokens from auth.json (refreshed by another process)",
                     entry.id, display,
                 )
+                # A peer's renewal commits the same pair to this row and the singleton under its own verdict (a quota
+                # probe keeps the 429 cooldown), so adopt that verdict; a pair the row never held is a re-login.
+                peer_rotation = auth_mod._credential_token_pair(persisted) == (store_access, store_refresh)
                 field_updates: dict[str, Any] = {
                     "access_token": store_access or entry.access_token,
                     "refresh_token": store_refresh or entry.refresh_token,
-                    **_CLEAR_STATUS,
+                    **({key: persisted.get(key) for key in _CLEAR_STATUS} if peer_rotation else _CLEAR_STATUS),
                 }
                 if state.get("last_refresh"):
                     field_updates["last_refresh"] = state["last_refresh"]
@@ -1913,9 +1913,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
     def _reset_cleared_after(self, entry: PooledCredential) -> Optional[float]:
         """Epoch of a ``hermes auth reset`` persisted by another process AFTER *entry*'s status, else None."""
         try:
-            row = next((p for p in read_credential_pool(self.provider)
-                        if isinstance(p, dict) and p.get("id") == entry.id), None)
-            cleared = _parse_absolute_timestamp((row or {}).get("status_cleared_at"))
+            row = persisted_row(read_credential_pool(self.provider), entry.id)
+            cleared = _parse_absolute_timestamp(row.get("status_cleared_at"))
         except Exception as exc:
             logger.debug("Pool entry %s: could not read reset marker: %s", entry.id, exc)
             return None
@@ -2649,11 +2648,7 @@ def _env_payload(*, env_var: str, token: str, base_url: str) -> dict[str, Any]:
     return payload
 
 
-# Region-specific endpoints inferred from the key itself.
-_ENV_BASE_URL_RESOLVERS = {
-    "kimi-coding": _resolve_kimi_base_url,
-    "zai": _resolve_zai_base_url,
-}
+_ENV_SEED_PROFILE_BASE_URL = frozenset({"kimi-coding", "zai"})
 
 
 def _env_key_var_candidates(env_vars: list[str], entries: list[PooledCredential]) -> list[str]:
@@ -2713,14 +2708,13 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
         env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
     env_vars = _env_key_var_candidates(env_vars, entries)
 
-    resolve_base_url = _ENV_BASE_URL_RESOLVERS.get(provider)
     for env_var in env_vars:
         token = get_env_prefer_dotenv(env_var)
         if not token:
             continue
         base_url = env_url or pconfig.inference_base_url
-        if resolve_base_url is not None:
-            base_url = resolve_base_url(token, pconfig.inference_base_url, env_url)
+        if provider in _ENV_SEED_PROFILE_BASE_URL:
+            base_url = resolve_provider_base_url(provider, token, pconfig.inference_base_url, env_url, bundled_only=True)
         seed.upsert(f"env:{env_var}", _env_payload(env_var=env_var, token=token, base_url=base_url))
     return seed.result
 

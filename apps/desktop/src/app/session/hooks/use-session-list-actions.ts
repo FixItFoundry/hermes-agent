@@ -50,6 +50,7 @@ import {
   stampMessagingRowsWithListServer
 } from '@/store/session'
 import { sessionIdsOutsideSource } from '@/store/session-live-source'
+import { messagingWindowEdge, reconcileMessagingRefresh } from '@/store/session-messaging-pages'
 import {
   $removedSessionIds,
   captureSessionTombstoneGenerations,
@@ -139,6 +140,34 @@ function dropRemovalRaced(sessions: SessionInfo[], snapshot: SessionTombstoneGen
   const kept = sessions.filter(session => !raced(session))
 
   return kept.length === sessions.length ? sessions : kept
+}
+
+/** Publish a messaging refresh page and report whether it hit the cap. A
+ *  capped page keeps the rows "Load more" paged in past it (see
+ *  {@link reconcileMessagingRefresh}); `fetched` is the raw page before the
+ *  messaging-source filter and any carried-forward rows: the cap applies to
+ *  its length and the window's edge is read from it. */
+function publishMessagingRefresh(
+  rows: SessionInfo[],
+  fetched: readonly SessionInfo[] | undefined,
+  profileScope: string,
+  sessionProfile: string,
+  listServer: MessagingListServer | null
+): boolean {
+  const windowEdge = messagingWindowEdge(fetched, MESSAGING_SECTION_LIMIT)
+
+  const scope = {
+    connectionId: listServer?.connectionId ?? null,
+    profile: botModeFetchScope(profileScope)?.displayProfile ?? sessionProfile
+  }
+
+  setMessagingSessions(prev => {
+    const next = reconcileMessagingRefresh(prev, rows, windowEdge, scope)
+
+    return sameCronSignature(prev, next) ? prev : next
+  })
+
+  return windowEdge !== null
 }
 
 // Rows a session refresh must preserve even if the aggregator omits them:
@@ -374,10 +403,10 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
       setMessagingListServer(listServer)
 
-      setMessagingSessions(prev => (sameCronSignature(prev, rows) ? prev : rows))
+      const truncated = publishMessagingRefresh(rows, result.sessions, profileScope, sessionProfile, listServer)
       // Hit the cap → at least one platform may have more on disk than loaded,
       // so platform sections offer their own per-platform "load more".
-      setMessagingTruncated(result.sessions.length >= MESSAGING_SECTION_LIMIT)
+      setMessagingTruncated(truncated)
     } catch {
       // Non-fatal: the messaging sections just stay empty/stale.
     }
@@ -462,7 +491,21 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
       const total = result.total ?? incoming.length
 
-      setMessagingPlatformTotals(prev => ({ ...prev, [requestKey]: Math.max(total, incoming.length) }))
+      // The all-profiles total spans every profile; each profile's share, stored under the key a
+      // concrete scope reads, says whose agent the unloaded chats page into (HADESK-268).
+      const shares =
+        displayProfile === 'all'
+          ? Object.entries(result.profile_totals ?? {}).map(([profile, count]) => [
+              messagingTotalsKey(normalizeProfileKey(profile), platform),
+              count
+            ])
+          : []
+
+      setMessagingPlatformTotals(prev => ({
+        ...prev,
+        ...Object.fromEntries(shares),
+        [requestKey]: Math.max(total, incoming.length)
+      }))
     },
     [profileScope]
   )
@@ -724,11 +767,16 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
           setMessagingListServer(listServer)
 
-          setMessagingSessions(prev => (sameCronSignature(prev, messagingRows) ? prev : messagingRows))
-          // Hit the cap → at least one platform may have more on disk than loaded.
-          setMessagingTruncated(prev =>
-            messagingErrors?.length ? prev : result.messaging.sessions.length >= MESSAGING_SECTION_LIMIT
+          const messagingCapped = publishMessagingRefresh(
+            messagingRows,
+            result.messaging.sessions,
+            profileScope,
+            sessionProfile,
+            listServer
           )
+
+          // Hit the cap → at least one platform may have more on disk than loaded.
+          setMessagingTruncated(prev => (messagingErrors?.length ? prev : messagingCapped))
         }
       } catch (error) {
         noteSnapshotFailure(owns(), showLoading, snapshot)

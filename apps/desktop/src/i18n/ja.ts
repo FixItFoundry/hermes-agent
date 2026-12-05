@@ -3090,7 +3090,8 @@ export const jaOverrides = {
       updateFailed: 'モデルオプションの更新に失敗しました',
       fastFailed: '高速モードの更新に失敗しました',
       daybreak: 'Daybreak',
-      daybreakFailed: 'Daybreak の更新に失敗しました'
+      daybreakFailed: 'Daybreak の更新に失敗しました',
+      extendedContext: (size: string) => `${size} コンテキスト`
     },
     gatewayMenu: {
       connectionLabel: '接続',
@@ -3628,6 +3629,7 @@ export const jaOverrides = {
       copyFile: 'ファイルをコピー',
       copyPath: 'パスをコピー',
       failedCalls: (count: number) => `失敗したツール呼び出し: ${count}`,
+      notRecordedCalls: (count: number) => `記録されていない追加のツール呼び出し: ${count}`,
       skillActivity: {
         loading: 'スキルを読み込み中',
         loaded: 'スキルを読み込みました',

@@ -4664,7 +4664,8 @@ export const esOverrides = {
       updateFailed: 'No se pudo actualizar la opción del modelo',
       fastFailed: 'No se pudo actualizar el modo rápido',
       daybreak: 'Daybreak',
-      daybreakFailed: 'No se pudo actualizar Daybreak'
+      daybreakFailed: 'No se pudo actualizar Daybreak',
+      extendedContext: (size: string) => `Contexto de ${size}`
     },
     gatewayMenu: {
       connectionLabel: 'Conexión',
@@ -5346,6 +5347,7 @@ export const esOverrides = {
       copyPath: 'Copiar ruta',
       failedCalls: (count: number) =>
         `${count} ${count === 1 ? 'llamada a herramienta falló' : 'llamadas a herramientas fallaron'}`,
+      notRecordedCalls: (count: number) => `${count} ${count === 1 ? 'llamada a herramienta más no registrada' : 'llamadas a herramientas más no registradas'}`,
       skillActivity: {
         loading: 'Cargando skill',
         loaded: 'Skill cargada',

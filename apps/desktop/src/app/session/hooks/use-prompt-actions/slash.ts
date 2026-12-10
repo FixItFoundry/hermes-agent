@@ -1,4 +1,4 @@
-import { skillInvocationText } from '@hermes/shared'
+import { LOCAL_CONNECTION_ID, skillInvocationText } from '@hermes/shared'
 import { mergeUsage, parseCommandDispatch, parseSlashCommand, randomUuid } from '@hermes/shared'
 import { type MutableRefObject, useCallback, useRef } from 'react'
 
@@ -31,8 +31,10 @@ import { openCommandPalettePage } from '@/store/command-palette'
 import { markCompressDeferred } from '@/store/compaction'
 import { $composerAttachments, setComposerDraft } from '@/store/composer'
 import { beginProfilePick } from '@/store/default-profile'
+import { noteCommittedDraftOwner } from '@/store/draft-url-sync'
+import { activeGatewayConnectionId } from '@/store/gateway'
 import { applyGoalStatusText } from '@/store/goals'
-import { dismissNotification, notify, notifyError } from '@/store/notifications'
+import { dismissNotification, notify, notifyError, RECOVERY_ACTIONS } from '@/store/notifications'
 import { setPetScale } from '@/store/pet-gallery'
 import { $petGenInput, openPetGenerate } from '@/store/pet-generate'
 import {
@@ -76,6 +78,7 @@ import type {
   SessionTitleResponse,
   SlashExecResponse
 } from '../../../types'
+import type { BranchTarget } from '../use-session-actions/options'
 
 import { remoteBrowserManageRefusal } from './browser-manage-refusal'
 import { adoptPreparedSubmission, preparedSubmissionKey } from './prepared-submissions'
@@ -103,6 +106,9 @@ import {
 // host is still compressing (#97948).
 export const SESSION_COMPRESS_TIMEOUT_MS = 660_000
 const WAKE_START_TIMEOUT_MS = 180_000
+
+const compressNoticeAction = (summary: NonNullable<SessionCompressResponse['summary']>) =>
+  summary.blocked_by_data_policy ? { action: RECOVERY_ACTIONS.openCompressionModel() } : {}
 
 const wakeDeviceLabel = (device?: WakeInputDeviceStatus): string => {
   if (!device) {
@@ -157,7 +163,8 @@ interface SlashCommandDeps {
     text: string,
     storedSessionId?: string | null
   ) => void
-  branchCurrentSession: () => Promise<boolean>
+  // Forks the chat the command resolved against, never the foreground one.
+  branchCurrentSession: (target?: BranchTarget) => Promise<boolean>
   busyRef: MutableRefObject<boolean>
   copy: Translations['desktop']
   createBackendSessionForSend: (preview?: string | null) => Promise<string | null>
@@ -686,8 +693,15 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
           startFreshSessionDraft({ title: arg })
         },
-        branch: async () => {
-          await branchCurrentSession()
+        // Same target ladder as every other session command: a split tile's
+        // `/branch` forks the tile's chat on the tile's machine and profile, not
+        // the foreground's. Never mints a session: a bare draft has nothing to fork.
+        branch: async ({ sessionHint }) => {
+          await branchCurrentSession(
+            sessionHint
+              ? { owner: destination.owner, runtimeId: sessionHint, storedSessionId: initialStoredId }
+              : undefined
+          )
         },
         // Desktop owns the active turn, while the historical slash worker
         // only stops background terminal processes. Interrupt the exact chat
@@ -987,6 +1001,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               }
 
               notify({
+                ...compressNoticeAction(result.summary),
                 durationMs: 5_000,
                 id: noticeId,
                 kind: aborted ? 'error' : 'success',
@@ -1242,6 +1257,10 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             // Capture the source the swap landed on (null on the v1 profile path)
             // so the draft's owner matches the socket that will mint it.
             captureNewChatSource()
+            noteCommittedDraftOwner(
+              { connectionId: activeGatewayConnectionId() ?? LOCAL_CONNECTION_ID, profile: key },
+              currentNewChatIntent()
+            )
             notify({ kind: 'success', message: copy.newChatsProfile(match.name) })
           } catch (err) {
             if (intent === currentNewChatIntent()) {

@@ -742,6 +742,10 @@ export interface SessionInfo {
    *  rows served by the primary/local backend. Opens must route through the
    *  connection-scoped gateway (`ensureGatewayAgent`) when present. */
   connection_id?: string
+  /** Client-only marker for a new chat that has not had its first prompt sent.
+   *  The sidebar paints it as the muted provisional row under its agent; it is
+   *  never part of session history and disappears with its unsent tab. */
+  provisional?: boolean
 }
 
 export type TimelineDisplayMetadata =
@@ -1221,8 +1225,18 @@ export interface ProfileSoul {
   exists: boolean
 }
 
+/** A profile whose delete did not finish: its files remain, so `hermes profile list` shows it as delete incomplete. */
+export interface UnfinishedProfileDelete {
+  /** How to finish the delete or keep the profile (CLI commands). */
+  message: string
+  name: string
+  path: string
+}
+
 export interface ProfilesResponse {
   profiles: ProfileInfo[]
+  /** Absent on older backends. */
+  unfinished_deletes?: UnfinishedProfileDelete[]
 }
 
 export interface SkillInfo {
@@ -1432,6 +1446,10 @@ export interface SessionSearchResult {
    *  for untitled sessions. The sidebar maps it onto the synthesized row so
    *  search hits show the actual name, not the matched-message snippet. */
   title?: string | null
+  /** Profile that served the hit. Search is profile-scoped, so this is the
+   *  owning profile — the one a synthesized row's actions must route to.
+   *  Older gateways omit it; callers fall back to the requested scope. */
+  profile?: string | null
 }
 
 export interface SessionSearchResponse {
@@ -1702,6 +1720,9 @@ export interface BackendUpdateCheckResponse {
    *  that relation is unknown (the backend still keeps its build) or the track pins no release. */
   ahead_of_release?: boolean | null
   can_apply: boolean
+  /** True when the connected backend is a git source install that can persist a channel via
+   *  `POST /api/hermes/update/channel`. Absent on older backends that predate channel switching. */
+  channel_selectable?: boolean
   update_command: string | null
   message: string | null
   commits?: BackendUpdateCommit[]

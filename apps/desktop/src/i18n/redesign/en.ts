@@ -283,8 +283,9 @@ export const enRedesign: RedesignOverlay = {
     },
     about: {
       channel: {
+        backendTitle: 'Machine update channel',
         heldBody: v =>
-          `This build is newer than stable release ${v}. Your chats already use a Hermes runtime that ${v} cannot open, so Hermes stays on this build until a newer stable release ships.`
+          `This build is newer than release ${v}. Your chats already use a Hermes runtime that ${v} cannot open, so Hermes stays on this build until a newer release ships.`
       }
     },
     connections: {
@@ -297,6 +298,7 @@ export const enRedesign: RedesignOverlay = {
       launchModeDesc: 'When off, Chats opens on the primary machine.',
       searchPlaceholder: 'Search machines…',
       noSearchResults: 'No machines match your search.',
+      addConnection: 'Add machine',
       kindRemote: 'Remote machine',
       kindRemoteDesc: 'A machine running Hermes reachable over HTTP(S) — LAN, Tailscale, or the internet.',
       urlTitle: 'Machine URL',
@@ -738,7 +740,11 @@ export const enRedesign: RedesignOverlay = {
     newSessionIn: label => `New chat in ${label}`
   },
   composer: {
-    portalPlaceholders: ['Ask Hermes anything', 'Give Hermes a task', 'Make a routine with Hermes'],
+    portalPlaceholders: [
+      agent => `Ask ${agent} anything`,
+      agent => `Give ${agent} a task`,
+      agent => `Make a routine with ${agent}`
+    ],
     voiceEngineChained: 'Speech-to-text + agent voice',
     voiceEngineLive: 'GPT-Live (full-duplex, delegates to the agent)',
     commandDescs: {

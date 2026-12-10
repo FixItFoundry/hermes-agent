@@ -4,11 +4,12 @@ import { useEffect, useRef } from 'react'
 import { resumeAccountConnect } from '@/app/capabilities/connectors/data/deep-link'
 import { closeActiveTab } from '@/app/chat/close-tab'
 import { commandFocusedPreview } from '@/app/chat/right-rail/preview-nav'
-import { mainChatOccupied, openSession, type OpenSessionWorkspaceScope } from '@/app/open-session'
+import { mainChatOccupied, openSession, type OpenSessionWorkspaceScope, promoteSessionToMain } from '@/app/open-session'
 import { commandFocusedTerminal, wordEraseFocusedTerminal } from '@/app/right-sidebar/terminal/terminal-context-menu'
 import { openConnectionDoneLink } from '@/components/assistant-ui/connector-tool'
 import { $diskPluginsScanPending } from '@/contrib/runtime-loader'
 import { getSession } from '@/hermes'
+import { browserDraftOwnerFromHash } from '@/lib/browser-session-url'
 import { sessionWindowKey } from '@/lib/browser-window'
 import { resolveDeepLinkAction } from '@/lib/deeplink-routes'
 import { pathFromHermesDeepLink, resolveHermesOpenPath } from '@/lib/hermes-open-target'
@@ -350,7 +351,7 @@ function runColdStartRestore(ctx: ColdStartRestoreContext): boolean {
   // before boot finished), or a hidden-then-shown window keeps its explicit
   // destination. Hijacking `/` mid-create aborts the submit and leaves the
   // restored session stranded while creatingSessionRef suppresses resume.
-  if (creatingSessionRef?.current || locationPathname !== NEW_CHAT_ROUTE) {
+  if (creatingSessionRef?.current || locationPathname !== NEW_CHAT_ROUTE || browserDraftOwnerFromHash()) {
     return true
   }
 
@@ -862,7 +863,7 @@ export function useDesktopIntegrations({
         return
       }
 
-      void closeActiveTab(id => navigate(sessionRoute(id)))
+      void closeActiveTab((id, owner) => promoteSessionToMain(id, navigate, owner))
     })
 
     return () => unsubscribe?.()

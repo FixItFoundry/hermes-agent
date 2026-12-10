@@ -1,8 +1,10 @@
 import { isGatewayReauthRequired, resolveGatewayWsUrl } from '@hermes/shared'
 
+import type { GatewayDialTarget } from '@/api/client'
 import type { HermesConnection } from '@/global'
 import type { HermesGateway } from '@/hermes'
-import { cloudSignInRefusalOf, offerCloudSignInRefusal } from '@/lib/browser-transport'
+import { UnservedProfileError } from '@/lib/browser-served-profiles'
+import { CloudMachineAsleepError, cloudSignInRefusalOf, offerCloudSignInRefusal } from '@/lib/browser-transport'
 import { cloudSignInNoticeId } from '@/lib/cloud-signin-refusal'
 import { wakingWhile } from '@/lib/cloud-waking'
 import {
@@ -37,6 +39,11 @@ export const ACTIVE_GATEWAY_OPEN_WAIT_MS = 8_000
  *  it parks the scope until the user's next open, so focus, wake and backoff never redial it. */
 export const parksUntilSignIn = (error: unknown): error is Error =>
   isGatewayReauthRequired(error) || cloudSignInRefusalOf(error) !== null
+
+/** A refusal only the user's own open answers: a profile that gateway does not serve, or a sleeping
+ *  Cloud machine an automatic dial would have woken. No scheduled redial runs until then. */
+export const parksUntilOpen = (error: unknown): error is Error =>
+  error instanceof UnservedProfileError || error instanceof CloudMachineAsleepError
 
 /** One secondary (pool) socket the gateway registry (store/gateway.ts) keeps. */
 export interface Secondary {
@@ -139,6 +146,10 @@ export async function joinedDialOpened(entry: Secondary, wake: boolean): Promise
       entry.connectPromise = null
     }
 
+    // The joined automatic dial may have parked the entry (a sleeping Cloud machine): the user's
+    // own open re-arms it, or the socket it opens next would be closed at once.
+    entry.wantOpen = true
+
     return false
   }
 }
@@ -239,3 +250,8 @@ export function routeOpened(entry: Pick<Secondary, 'connectionId' | 'profile'>):
     dismissNotification(prompt)
   }
 }
+
+/** What a secondary declares for: its descriptor under the connection id its requests are tagged with (a legacy
+ *  profile route's descriptor may name a registry connection the app does not judge them as). */
+export const secondaryDialTarget = (entry: Pick<Secondary, 'connection' | 'connectionId'>): GatewayDialTarget | null =>
+  entry.connection && { ...entry.connection, connectionId: entry.connectionId ?? undefined }

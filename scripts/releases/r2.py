@@ -287,6 +287,11 @@ def _effective_timeout(default: float) -> float:
     return min(default, budget.per_request_timeout, remaining)
 
 
+def _budget_exhausted() -> bool:
+    budget = _ACTIVE_BUDGET.get()
+    return budget is not None and budget.deadline <= time.monotonic()
+
+
 class _BudgetedSocketReader(io.RawIOBase):
     """Give every socket wait only the time the active budget has left and observe cancellation.
 
@@ -533,6 +538,10 @@ class _TransferMismatch(ValueError):
     """A completed download whose size or SHA256 disagrees with its receipt."""
 
 
+class _RangedPartTruncated(_TransferMismatch):
+    """A ranged 206 part ended before delivering its full byte range."""
+
+
 def download_public_object(
     base: str, key: str, file: Path, *, expected_size: int, expected_sha256: str,
     part_size: int | None = None, ranged: bool = False,
@@ -550,6 +559,7 @@ def _download_url(
     *, expected_size: int, expected_sha256: str, part_size: int | None = None, ranged: bool = False,
 ) -> None:
     """Publish a download locally only after its exact receipt matches."""
+    from scripts.releases.progress import log
     from . import r2_multipart
 
     if type(expected_size) is not int or expected_size < 0 or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
@@ -559,18 +569,35 @@ def _download_url(
         raise ValueError("Download part_size must be positive")
     file = Path(file)
     file.parent.mkdir(parents=True, exist_ok=True)
+    fallback_fresh_timestamp = False
     if ranged and expected_size > effective_part_size:
-        if r2_multipart.download_file(
-            url, file, request_headers,
-            expected_size=expected_size, expected_sha256=expected_sha256, part_size=effective_part_size,
-        ):
-            return
-    _download_single(url, file, request_headers, expected_size=expected_size, expected_sha256=expected_sha256)
+        try:
+            if r2_multipart.download_file(
+                url, file, request_headers,
+                expected_size=expected_size, expected_sha256=expected_sha256, part_size=effective_part_size,
+            ):
+                return
+        except (TimeoutError, _RangedPartTruncated) as error:
+            if _is_cancelled():
+                raise _DownloadCancelled() from error
+            if _budget_exhausted():
+                raise
+            reason = "timed out" if isinstance(error, TimeoutError) else "truncated"
+            log(
+                f"  ! {urlparse(url).path} parallel ranged download {reason} "
+                f"({type(error).__name__}: {error}); falling back to single-stream GET"
+            )
+        fallback_fresh_timestamp = True
+    _download_single(
+        url, file, request_headers,
+        expected_size=expected_size, expected_sha256=expected_sha256,
+        fresh_timestamp=fallback_fresh_timestamp,
+    )
 
 
 def _download_single(
     url: str, file: Path, request_headers: Callable[..., dict[str, str]],
-    *, expected_size: int, expected_sha256: str,
+    *, expected_size: int, expected_sha256: str, fresh_timestamp: bool = False,
 ) -> None:
     import tempfile
     from scripts.releases.progress import log
@@ -580,10 +607,16 @@ def _download_single(
         if _is_cancelled():
             raise _DownloadCancelled()
         conn = _connection(url, timeout=_effective_timeout(_DOWNLOAD_SINGLE_READ_TIMEOUT))
+        response: http.client.HTTPResponse | None = None
         temporary = None
         retryable_error: BaseException | None = None
         try:
-            conn.request("GET", parsed.path, headers=request_headers(attempt))
+            headers = (
+                request_headers(attempt, fresh_timestamp=True)
+                if fresh_timestamp
+                else request_headers(attempt)
+            )
+            conn.request("GET", parsed.path, headers=headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise R2RequestError("GET", parsed.path, response.status)
@@ -618,6 +651,8 @@ def _download_single(
         except (OSError, http.client.HTTPException) as error:
             retryable_error = error
         finally:
+            if response is not None:
+                response.close()
             conn.close()
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -859,7 +894,10 @@ def put_object(
     if is_path:
         payload = os.fspath(payload)
         size = os.path.getsize(payload)
-        body_hash = file_sha256(payload)
+        is_multipart = size > multipart_part_size
+        # Multipart uploads hash each part inside r2_multipart.upload_file; only
+        # single-part PUTs (and 412 conflict verification) need a whole-file digest.
+        body_hash: str | None = None if is_multipart else file_sha256(payload)
 
         def body_iter_factory() -> Iterable[bytes]:
             return stream_file(payload)
@@ -867,6 +905,7 @@ def put_object(
         body: bytes | None = None
     else:
         size = len(payload)
+        is_multipart = False
         body_hash = hashlib.sha256(payload).hexdigest()
         body_iter_factory = None
         body = payload
@@ -881,11 +920,12 @@ def put_object(
     response: Response | None = None
     for _ in range(3):
         try:
-            if is_path and size > multipart_part_size:
+            if is_multipart:
                 from .r2_multipart import upload_file
 
                 upload_file(url, cast(str, payload), size, creds, content_type, extra, multipart_part_size)
                 break
+            assert body_hash is not None
             response = (
                 fetcher(method="PUT", url=url, body_hash=body_hash, body=body,
                         content_length=size, extra_headers=extra)
@@ -901,6 +941,8 @@ def put_object(
             last_error = err
             if err.status == 412 and is_path and conditions.get("If-None-Match") == "*":
                 # Immutable conflict: verify the remote bytes ARE ours.
+                if body_hash is None:
+                    body_hash = file_sha256(cast(str, payload))
                 verify_remote_artifact(
                     url, creds, now, size, body_hash, algorithm="sha256", encoding="hex",
                     fetcher=fetcher,

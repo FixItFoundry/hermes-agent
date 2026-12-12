@@ -1,4 +1,4 @@
-import { type OwnerScope, ownerScoped, profileScoped } from '@/api/client'
+import { capabilityScoped, type OwnerScope, ownerScoped, type ProfileScope, profileScoped } from '@/api/client'
 import { hermesApi } from '@/hermes'
 
 /**
@@ -24,18 +24,78 @@ export const LIVE_ENGINE_MODES = ['gpt-live', 'grok-live', 'gemini-live'] as con
 
 export type LiveEngineMode = (typeof LIVE_ENGINE_MODES)[number]
 
+/** The subscription sign-in that also runs an engine (GPT-Live on ChatGPT, Grok Voice on a
+ *  SuperGrok / X Premium+ account). Gemini Live has none: no Google plan covers Live. */
+export const LIVE_ENGINE_SIGN_IN: Partial<
+  Record<LiveEngineMode, { account: string; authKey: string; plan: string; provider: string }>
+> = {
+  'gpt-live': { account: 'ChatGPT', authKey: 'voice.gpt_live.auth', plan: 'ChatGPT', provider: 'openai-codex' },
+  'grok-live': { account: 'xAI', authKey: 'voice.grok_live.auth', plan: 'SuperGrok / X Premium+', provider: 'xai-oauth' }
+}
+
+/** The env key each live engine reads: none of them is served by a Nous subscription, so a
+ *  missing-key row opens Providers → API keys on that vendor's card. */
+const ENGINE_KEY: Record<LiveEngineMode, string> = {
+  'gemini-live': 'GEMINI_API_KEY',
+  'gpt-live': 'OPENAI_API_KEY',
+  'grok-live': 'XAI_API_KEY'
+}
+
+/** Settings → Providers → API keys, scrolled to and expanding `mode`'s vendor key. */
+export function engineKeyRoute(mode: LiveEngineMode): string {
+  return `/settings?${new URLSearchParams({ key: ENGINE_KEY[mode], pview: 'keys', tab: 'providers' })}`
+}
+
 /** `voice.voice_chat_mode`: `auto` resolves to the first live engine with a key, else chained. */
 export type VoiceChatMode = 'auto' | 'chained' | LiveEngineMode
+
+/** Whose account each live engine runs on (brand names, not translated). */
+export const LIVE_ENGINE_VENDOR: Record<LiveEngineMode, string> = {
+  'gemini-live': 'Google',
+  'gpt-live': 'OpenAI',
+  'grok-live': 'xAI'
+}
 
 export function isLiveEngineMode(mode: unknown): mode is LiveEngineMode {
   return typeof mode === 'string' && (LIVE_ENGINE_MODES as readonly string[]).includes(mode)
 }
 
+/** `voice.<engine>.auth`: which credential a live engine runs on (`speech/voice/live_auth.py`). */
+export const LIVE_AUTH_MODES = ['auto', 'subscription', 'api_key'] as const
+
+export type LiveAuthMode = (typeof LIVE_AUTH_MODES)[number]
+
 export interface LiveEngineStatus {
   available: boolean
   reason: null | string
+  /** Which credential the engine runs on (e.g. `ChatGPT subscription`); null without one. */
+  source: null | string
   model: string
   voice: string
+  /** The configured preference; `api_key` for an engine no subscription covers. Absent from a
+   *  backend that predates the choice. */
+  auth?: LiveAuthMode
+  /** Which credentials the profile holds (never the credentials). */
+  credentials?: { apiKey: boolean; subscription: boolean }
+}
+
+/** A call that moved off the subscription onto the API key (`auth_fallback` on the session answer). */
+export interface LiveAuthFallback {
+  reason: 'quota' | 'refused'
+  detail: string
+}
+
+export function parseAuthFallback(raw: unknown): LiveAuthFallback | null {
+  if (!raw || typeof raw !== 'object') {
+    return null
+  }
+
+  const record = raw as Record<string, unknown>
+
+  return {
+    detail: typeof record.detail === 'string' ? record.detail : '',
+    reason: record.reason === 'quota' ? 'quota' : 'refused'
+  }
 }
 
 export interface VoiceLiveStatus {
@@ -120,6 +180,8 @@ export interface VoiceLiveHandlers {
   /** The engine's VAD heard the user start / stop talking. GPT-Live has no such event: its input
    *  transcript deltas (`onTranscript`) stand in. */
   onUserSpeaking?: (speaking: boolean) => void
+  /** Auto moved this call off the subscription (plan refused or allowance spent) onto the API key. */
+  onAuthFallback?: (fallback: LiveAuthFallback) => void
 }
 
 const CLOSE_TIMEOUT_MS = 15_000
@@ -141,11 +203,16 @@ function parseEngineStatus(raw: unknown): LiveEngineStatus | undefined {
   }
 
   const record = raw as Record<string, unknown>
+  const held =
+    record.credentials && typeof record.credentials === 'object' ? (record.credentials as Record<string, unknown>) : null
 
   return {
+    ...((LIVE_AUTH_MODES as readonly unknown[]).includes(record.auth) && { auth: record.auth as LiveAuthMode }),
+    ...(held && { credentials: { apiKey: held.api_key === true, subscription: held.subscription === true } }),
     available: Boolean(record.available),
     model: typeof record.model === 'string' ? record.model : '',
     reason: typeof record.reason === 'string' ? record.reason : null,
+    source: typeof record.source === 'string' ? record.source : null,
     voice: typeof record.voice === 'string' ? record.voice : ''
   }
 }
@@ -170,7 +237,7 @@ export function parseVoiceLiveStatus(response: Record<string, unknown>): VoiceLi
     }
   }
 
-  const top = parseEngineStatus(response) ?? { available: false, model: '', reason: null, voice: '' }
+  const top = parseEngineStatus(response) ?? { available: false, model: '', reason: null, source: null, voice: '' }
 
   if (!response.engines) {
     engines['gpt-live'] = top
@@ -185,10 +252,11 @@ export function parseVoiceLiveStatus(response: Record<string, unknown>): VoiceLi
   }
 }
 
-export async function fetchVoiceLiveStatus(): Promise<null | VoiceLiveStatus> {
+/** The talked-to profile's status, or `scope`'s (a Settings page editing another agent). */
+export async function fetchVoiceLiveStatus(scope?: ProfileScope): Promise<null | VoiceLiveStatus> {
   try {
     const response = await hermesApi<{ ok: boolean } & Record<string, unknown>>({
-      ...profileScoped(),
+      ...(scope === undefined ? profileScoped() : capabilityScoped(scope)),
       path: '/api/audio/voice-live/status'
     })
 
@@ -500,6 +568,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     }
 
     const response = await hermesApi<{
+      auth_fallback?: unknown
       greeting?: string
       ok: boolean
       session?: { id: string }
@@ -522,6 +591,11 @@ export class VoiceLiveSession implements VoiceLiveTransport {
 
     this.sessionId = response.session?.id ?? null
     this.greeting = response.greeting?.trim() ?? ''
+    const fallback = parseAuthFallback(response.auth_fallback)
+
+    if (fallback) {
+      this.handlers.onAuthFallback?.(fallback)
+    }
     await connection.setRemoteDescription({ sdp: response.transport.sdp, type: 'answer' })
   }
 

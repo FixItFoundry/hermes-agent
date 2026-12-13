@@ -8,7 +8,7 @@ import { openTalkOverTap, TalkOverHold, type TalkOverTap } from '@/lib/voice-tal
  * GPT-Live voice chat: the full-duplex voice frontend that DELEGATES to Hermes.
  *
  * `voice.voice_chat_mode: gpt-live` swaps the chained mic → STT → turn → TTS
- * loop for one OpenAI voice model (`gpt-live-1`) that listens and speaks at
+ * loop for one OpenAI voice model (`gpt-live-1.1`) that listens and speaks at
  * the same time over WebRTC and has no tools of its own. Whenever the user
  * asks for real work it emits `session.delegation.created`; the desktop turns
  * that into an ordinary Hermes turn on the open session and streams the reply
@@ -201,6 +201,11 @@ export interface VoiceLiveHandlers {
   onClosed: (reason: string, usageSeconds: null | number) => void
   /** Transcript deltas, for captions / live UI. */
   onTranscript?: (fragment: LiveTranscriptFragment) => void
+  /** The vendor's cumulative live hypothesis of the user's words before their transcript (Grok's
+   *  `input_audio_transcription.updated`); display only, the next user `onTranscript` replaces it. */
+  onUserHearing?: (text: string) => void
+  /** The call's (echo-cancelled) microphone capture is open: the live UI's level meter reads it. */
+  onMicStream?: (stream: MediaStream) => void
   /** The user cut the voice off: of item `item`'s words only `heard` were played (its transcript
    *  ran ahead of the audio). */
   onTranscriptCut?: (item: string, heard: string) => void
@@ -600,6 +605,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     }
 
     this.microphone = microphone
+    this.handlers.onMicStream?.(microphone)
     const tapIO = {
       muted: () => this.micMuted,
       onTalkOver: () => this.talkOver.heard(),

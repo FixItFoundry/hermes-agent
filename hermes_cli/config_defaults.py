@@ -39,7 +39,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # journal_mode: SQLite journal mode for every Hermes DB. "wal" default; use "delete" on
     # weak-fsync/shared filesystems where WAL is not crash-safe (macOS virtiofs, NFS, SMB).
     "database": DatabaseSection.defaults(),
-    # Server-process fd soft limit (clamped to the hard limit) + glibc arena cap; 0/false/null = off.
+    # Server-process fd soft limit, glibc arena cap and emergency disk reserve; 0/false/null = off.
     "runtime": RuntimeSection.defaults(),
     # Global active chat session cap across CLI, TUI/dashboard, and messaging. None/0 = unbounded.
     "max_concurrent_sessions": None,
@@ -459,11 +459,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # `hermes config set browser.camofox.<key>` is accepted and user values are never stripped.
         "camofox": {},
     },
-    # Stale git worktree lifecycle (`hermes -w`, `/worktree new`, subagent isolation, Desktop). The
-    # sweep runs at `hermes -w` startup and every 6h from the cron ticker over every repo Hermes made
-    # a worktree in. Trees idle past their tier (hermes-*/subagent-* 24h, named 72h) that are clean
-    # and merged are removed; dirty or unpushed ones are archived to refs/hermes/archive/<tree>
-    # first (`hermes worktree restore <name>`). Live trees and Kanban t_<hex> trees are never touched.
+    "worktree_min_free_gb": 2,  # no new worktree unless its disk keeps this many GB + 2x the checkout free; 0 = off
+    # Stale git worktree lifecycle: the sweep (at `hermes -w` startup, every 6h from the cron ticker, in
+    # every repo Hermes made a worktree in) removes clean merged trees idle past their tier (hermes-*/
+    # subagent-* 24h, named 72h) and archives dirty or unpushed ones to refs/hermes/archive/<tree> first
+    # (`hermes worktree restore <name>`). Live and Kanban t_<hex> trees are never touched.
     "worktrees": {
         "archive_dirty": True,  # false = never remove a dirty/unpushed tree (the pre-archive behaviour)
         # Untracked files larger than this (MB) are not archived, so a tree holding one is kept.
@@ -1345,7 +1345,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "goals": {
         # Max continuation turns before auto-pause (/goal resume) — guards against judge false
         # negatives and unbounded spend.
-        "max_turns": 20,
+        "max_turns": 250,
     },
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially

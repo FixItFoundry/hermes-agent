@@ -26347,6 +26347,18 @@
             ],
             "default": null,
             "title": "Paused"
+          },
+          "unsaved": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unsaved"
           }
         },
         "title": "MessageCompletePayload",

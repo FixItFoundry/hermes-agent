@@ -462,6 +462,12 @@ export const en: Translations = {
       codeSkewRestartRequired:
         'Hermes was updated but is still running the old version. Restart it to finish the update.',
       rpcOutOfSync: 'The app and the backend are on different versions. Update both.',
+      gatewayNoReply: 'Hermes is taking too long to answer. It may be busy; try again in a moment.',
+      gatewayDisconnected: 'Lost the connection to Hermes. It reconnects on its own; try again in a moment.',
+      gatewayConnectionChanged: 'Hermes reconnected while this was in progress. Try again.',
+      gatewayNotConnected: "Hermes isn't connected yet. Try again in a moment.",
+      gatewayUnreachable: "Can't reach Hermes. Make sure it's running, then try again.",
+      gatewayRestarting: 'Hermes is restarting. Try again in a moment.',
       restartHermesFailed: "Couldn't restart Hermes"
     },
     actions: {
@@ -4439,6 +4445,7 @@ export const en: Translations = {
       xhigh: 'Extra High',
       max: 'Max',
       ultra: 'Ultra',
+      persistent: 'Persistent',
       sendsOnRoute: (level: string) => `sends ${level} on this route`,
       updateFailed: 'Model option update failed',
       fastFailed: 'Fast mode update failed',
@@ -4922,6 +4929,10 @@ export const en: Translations = {
       errorChooseModelLink: 'Choose another model',
       errorRetryAtResetShort: time => `Retry at ${time}`,
       errorRateLimitResetBody: (provider, time) => `You've hit ${provider}'s rate limit. It resets at ${time}.`,
+      errorRateLimitQuotaTitle: provider => `${provider} usage limit reached`,
+      errorRateLimitQuotaResetBody: provider =>
+        `Your ${provider} usage limit has reset. Retry to send it again.`,
+      errorResolvedNote: title => `${title} · Resolved, a later reply went through.`,
       errorGenericProvider: 'The AI service',
       errorToastTitle: "Hermes couldn't finish the reply",
       errorRetry: 'Retry',

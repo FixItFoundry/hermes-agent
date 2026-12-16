@@ -502,7 +502,13 @@ export const deOverrides = {
       codeSkewRestartRequired:
         'Dieses Backend läuft nach einem Update mit altem Code. Starten Sie es neu, um den neuen Code zu laden.',
       rpcOutOfSync: 'App und Backend laufen in unterschiedlichen Versionen. Aktualisieren Sie beide.',
-      restartHermesFailed: 'Hermes konnte nicht neu gestartet werden'
+      restartHermesFailed: 'Hermes konnte nicht neu gestartet werden',
+      gatewayNoReply: 'Hermes braucht zu lange für eine Antwort. Vielleicht ist es ausgelastet; versuchen Sie es gleich noch einmal.',
+      gatewayDisconnected: 'Die Verbindung zu Hermes ist abgebrochen. Sie wird automatisch wiederhergestellt; versuchen Sie es gleich noch einmal.',
+      gatewayConnectionChanged: 'Hermes hat sich währenddessen neu verbunden. Versuchen Sie es erneut.',
+      gatewayNotConnected: 'Hermes ist noch nicht verbunden. Versuchen Sie es gleich noch einmal.',
+      gatewayUnreachable: 'Hermes ist nicht erreichbar. Prüfen Sie, ob es läuft, und versuchen Sie es dann erneut.',
+      gatewayRestarting: 'Hermes startet neu. Versuchen Sie es gleich noch einmal.'
     },
     actions: {
       restartHermes: 'Hermes neu starten',
@@ -4934,6 +4940,7 @@ export const deOverrides = {
       xhigh: 'Extra hoch',
       max: 'Max',
       ultra: 'Ultra',
+      persistent: 'Dauerhaft',
       sendsOnRoute: (level: string) => `sendet ${level} auf dieser Route`,
       updateFailed: 'Aktualisierung der Modelloptie schlug fehl',
       fastFailed: 'Aktualisierung des Schnell-Modus schlug fehl',
@@ -5546,6 +5553,10 @@ export const deOverrides = {
       errorRetryAtResetShort: time => `Um ${time} erneut versuchen`,
       errorRateLimitResetBody: (provider, time) =>
         `Sie haben das Anfragelimit von ${provider} erreicht. Es wird um ${time} zurückgesetzt.`,
+      errorRateLimitQuotaTitle: provider => `${provider}-Nutzungslimit erreicht`,
+      errorRateLimitQuotaResetBody: provider =>
+        `Ihr ${provider}-Nutzungslimit wurde zurückgesetzt. Versuchen Sie es erneut, um die Nachricht zu senden.`,
+      errorResolvedNote: title => `${title} · Behoben, eine spätere Antwort kam durch.`,
       errorGenericProvider: 'Der KI-Dienst',
       errorToastTitle: 'Hermes konnte die Antwort nicht fertigstellen',
       errorRetry: 'Erneut versuchen',

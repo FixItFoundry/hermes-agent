@@ -191,7 +191,13 @@ export const ruOverrides = {
           ? 'Сервер вернул ошибку. Попробуйте ещё раз.'
           : `Сервер вернул ошибку (${status}). Попробуйте ещё раз.`,
       openaiRejectedApiKey: 'OpenAI отклонил API-ключ.',
-      openaiTtsNeedsKey: 'Для TTS OpenAI нужен VOICE_TOOLS_OPENAI_KEY или OPENAI_API_KEY.'
+      openaiTtsNeedsKey: 'Для TTS OpenAI нужен VOICE_TOOLS_OPENAI_KEY или OPENAI_API_KEY.',
+      gatewayNoReply: 'Hermes слишком долго не отвечает. Возможно, он занят; повторите через минуту.',
+      gatewayDisconnected: 'Соединение с Hermes потеряно. Оно восстановится само; повторите через минуту.',
+      gatewayConnectionChanged: 'Hermes переподключился во время операции. Повторите.',
+      gatewayNotConnected: 'Hermes ещё не подключён. Повторите через минуту.',
+      gatewayUnreachable: 'Hermes недоступен. Убедитесь, что он запущен, и повторите.',
+      gatewayRestarting: 'Hermes перезапускается. Повторите через минуту.'
     },
     voice: {
       configureSpeechToText: 'Настройте распознавание речи, чтобы использовать голосовой режим.',
@@ -3607,6 +3613,7 @@ export const ruOverrides = {
       xhigh: 'Очень высокое',
       max: 'Максимум',
       ultra: 'Ультра',
+      persistent: 'Постоянный',
       sendsOnRoute: (level: string) => `на этом маршруте отправляется ${level}`,
       updateFailed: 'Не удалось обновить опцию модели',
       fastFailed: 'Не удалось обновить быстрый режим',
@@ -4017,6 +4024,10 @@ export const ruOverrides = {
       errorChooseModelLink: 'Выбрать другую модель',
       errorRetryAtResetShort: time => `Повторить в ${time}`,
       errorRateLimitResetBody: (provider, time) => `Вы достигли лимита запросов ${provider}. Он сбросится в ${time}.`,
+      errorRateLimitQuotaTitle: provider => `Лимит использования ${provider} исчерпан`,
+      errorRateLimitQuotaResetBody: provider =>
+        `Лимит использования ${provider} сброшен. Повторите, чтобы отправить сообщение снова.`,
+      errorResolvedNote: title => `${title} · Решено: следующий ответ прошёл.`,
       loadingSession: 'Загрузка сеанса',
       showEarlier: 'Показать ранние сообщения',
       showNewer: 'Показать более новые сообщения',

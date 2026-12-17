@@ -3785,6 +3785,7 @@ export interface SessionCwdSetResult {
 export interface SessionCloseParams {
   session_id: string
   profile?: string | null
+  reset_to_session_id?: string | null
 }
 export interface SessionCloseResult {
   closed: boolean
@@ -5366,6 +5367,7 @@ export interface SessionDetachParams {
   session_id: string
   subscription_id: string
   end_reason?: string | null
+  reset_to_session_id?: string | null
 }
 export interface SessionDetachResult {
   session_id: string

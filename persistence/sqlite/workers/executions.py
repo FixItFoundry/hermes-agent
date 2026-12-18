@@ -31,6 +31,7 @@ from persistence.workers.executions import (
     AdmissionWorkerScope, ChildExecution, ChildReservation, WorkerAuxiliaryUsage, WorkerExecutionId,
     WorkerExecutionRecord, WorkerKind, WorkerMainUsage, WorkerStatus, WorkerTurnLease,
 )
+from persistence.workers.receipts import WorkerToolDispatch
 from persistence.workers.sessions import (
     RowAnnotation, ToolPin, TranscriptAppendOptions, WorkerActivity, WorkerAppendResult, WorkerBillingRoute,
     WorkerMessage, WorkerSessionCreate, WorkerTitleResult,
@@ -40,7 +41,7 @@ from .._backend import SQLiteStore, register_repository
 from ..authority._runtime import _worker_public, refused
 from . import _gateway
 from ._compression import worker_claim_origin, worker_retry_target
-from ._receipt import mutate_worker_execution
+from ._receipt import mutate_worker_execution, worker_tool_dispatches
 
 __all__ = ["SQLiteWorkerExecutionRepository"]
 
@@ -73,6 +74,14 @@ def _annotations(result: Mapping[str, Any]) -> tuple[RowAnnotation, ...]:
     return tuple(RowAnnotation.from_wire(annotation) for annotation in result['annotations'])
 
 
+def _tool_dispatch(row: Mapping[str, Any]) -> WorkerToolDispatch:
+    return WorkerToolDispatch(
+        execution_id=WorkerExecutionId(row['execution_id']), session_id=SessionId(row['session_id']),
+        generation=ExecutionGeneration(row['generation']), sequence=row['sequence'], tool_call_id=row['tool_call_id'],
+        tool_name=row['tool_name'], dispatched_at=row['dispatched_at'],
+    )
+
+
 class SQLiteWorkerExecutionRepository:
     """See ``persistence.workers.executions.WorkerExecutionRepository`` and its six sibling protocols."""
 
@@ -91,14 +100,22 @@ class SQLiteWorkerExecutionRepository:
         return self._persist(operation, payload, epoch=epoch, execution_id=execution_id, session_id=session_id,
                              generation=generation, sequence=sequence)['value']
 
-    def _ledger(self, operation: str, payload: Any, epoch: Any, execution_id: Any, session_id: Any, generation: Any,
-                sequence: Any, worker_pid: Any, worker_birth: Any, owner_started_at: int | None = None,
-                probe_refused: str | None = None) -> Any:
+    def _receipt(self, operation: str, payload: Any, epoch: Any, execution_id: Any, session_id: Any, generation: Any,
+                 sequence: Any, worker_pid: Any, worker_birth: Any, owner_started_at: int | None = None,
+                 probe_refused: str | None = None) -> dict[str, Any]:
         with refused():
             return _gateway.persist_worker_delegation(
                 self._store.holder(), epoch=epoch, execution_id=execution_id, session_id=session_id,
                 generation=generation, sequence=sequence, operation=operation, payload=payload, worker_pid=worker_pid,
-                worker_birth=worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)['value']
+                worker_birth=worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)
+
+    def _ledger(self, operation: str, payload: Any, epoch: Any, execution_id: Any, session_id: Any, generation: Any,
+                sequence: Any, worker_pid: Any, worker_birth: Any, owner_started_at: int | None = None,
+                probe_refused: str | None = None) -> Any:
+        return self._receipt(operation=operation, payload=payload, epoch=epoch, execution_id=execution_id,
+                             session_id=session_id, generation=generation, sequence=sequence, worker_pid=worker_pid,
+                             worker_birth=worker_birth, owner_started_at=owner_started_at,
+                             probe_refused=probe_refused)['value']
 
     # ── WorkerExecutionRepository ─────────────────────────────────────────────
 
@@ -278,6 +295,12 @@ class SQLiteWorkerExecutionRepository:
                                execution_id=execution_id, session_id=session_id, generation=generation, sequence=sequence)
         return WorkerAppendResult(count=result['count'], annotations=_annotations(result))
 
+    def record_tool_dispatch(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, tool_call_id: str, tool_name: str) -> WorkerToolDispatch:
+        result = self._persist('tool.dispatch', {'tool_call_id': tool_call_id, 'tool_name': tool_name}, epoch=epoch,
+                               execution_id=execution_id, session_id=session_id, generation=generation, sequence=sequence)
+        return _tool_dispatch(dict(result['tool_dispatch'], execution_id=execution_id, generation=generation,
+                                   sequence=sequence))
+
     # ── WorkerCompressionRepository ───────────────────────────────────────────
 
     def acquire_compression_lock(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, lease: WorkerTurnLease) -> bool:
@@ -384,11 +407,15 @@ class SQLiteWorkerExecutionRepository:
         with refused():
             return SessionId(worker_retry_target(self._store.holder(), params))
 
+    def tool_dispatches(self, *, session_id: SessionId) -> tuple[WorkerToolDispatch, ...]:
+        with refused():
+            return tuple(map(_tool_dispatch, worker_tool_dispatches(self._store.holder(), session_id)))
+
     # ── WorkerDelegationLedger ────────────────────────────────────────────────
 
-    def dispatch_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, dispatch: WorkerDelegationDispatch | WorkerDelegationPayload, worker_pid: int, worker_birth: float, owner_started_at: int | None, probe_refused: Literal['permission_denied', 'worker_not_live'] | None = None) -> None:
-        self._ledger('delegation.dispatch', delegation_payload(dispatch), epoch, execution_id, session_id, generation, sequence,
-                     worker_pid, worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)
+    def dispatch_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, dispatch: WorkerDelegationDispatch | WorkerDelegationPayload, worker_pid: int, worker_birth: float, owner_started_at: int | None, probe_refused: Literal['permission_denied', 'worker_not_live'] | None = None) -> Literal['admission_conflict', 'delegation_capacity'] | None:
+        return self._receipt('delegation.dispatch', delegation_payload(dispatch), epoch, execution_id, session_id, generation, sequence,
+                             worker_pid, worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused).get('refused')
 
     def complete_delegation(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, completion: WorkerDelegationCompletion | WorkerDelegationPayload, worker_pid: int, worker_birth: float) -> None:
         self._ledger('delegation.complete', delegation_payload(completion), epoch,

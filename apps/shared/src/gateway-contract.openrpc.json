@@ -9511,6 +9511,18 @@
               }
             ],
             "default": null
+          },
+          "cols": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cols"
           }
         },
         "title": "CanonicalCreateParams",
@@ -10378,6 +10390,11 @@
             "default": "",
             "title": "Display Name",
             "type": "string"
+          },
+          "display_name_from_machine": {
+            "default": false,
+            "title": "Display Name From Machine",
+            "type": "boolean"
           },
           "skill_count": {
             "default": 0,
@@ -33677,6 +33694,11 @@
             "default": "",
             "title": "Display Name",
             "type": "string"
+          },
+          "display_name_from_machine": {
+            "default": false,
+            "title": "Display Name From Machine",
+            "type": "boolean"
           },
           "skill_count": {
             "default": 0,

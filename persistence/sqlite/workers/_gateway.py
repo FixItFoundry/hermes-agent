@@ -26,7 +26,9 @@ from session_rules.legacy_local import same_owner
 from ..authority._runtime import _admission, _epoch, _execution_rows, _secret_digest, _session
 from ..authority.coordination import _claim_pending_delivery, reserve_report_slot
 from ._receipt import apply_worker_receipt
-from ._runtime_workers import compact_terminal_receipts, descendant_range
+from ._runtime_workers import (
+    compact_terminal_receipts, declare_detached_worker, descendant_range, hold_unverified_loss,
+)
 
 
 def verify_claim(holder, params, claim):
@@ -48,7 +50,7 @@ def verify_claim(holder, params, claim):
 
 
 def reserve_admission_worker(holder, *, epoch, admission_id, principal_id, profile_id, pid, birth, secret, rule,
-                             worker_subject=None):
+                             worker_subject=None, detach_socket=None):
     """Return a private bootstrap scope; never accept caller-selected kind/target.
 
     Only the owner process may reserve its live direct exec child. The admission
@@ -88,6 +90,8 @@ def reserve_admission_worker(holder, *, epoch, admission_id, principal_id, profi
         conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                      "VALUES(?,?,'compute',?,?,'registered',?)",
                      (execution_id, sid, epoch, generation, _secret_digest(claim)))
+        if detach_socket is not None:
+            declare_detached_worker(conn, scope, admission_id, detach_socket)
         return scope | {'epoch': epoch}
 
     return holder._execute_write(write)
@@ -110,8 +114,9 @@ def lose_admission_worker(holder, row, scope):
                               (scope['execution_id'],)).fetchone()
         if worker is None or worker['generation'] != scope['generation'] or worker['owner_epoch'] != scope['epoch']:
             raise AuthorityRefusal('stale_generation')
-        conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=?", (scope['execution_id'],))
-        compact_terminal_receipts(conn, scope['execution_id'])
+        if not hold_unverified_loss(conn, scope['execution_id'], require_exit=scope['require_exit']):
+            conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=?", (scope['execution_id'],))
+            compact_terminal_receipts(conn, scope['execution_id'])
         # The worker ran every member of its execution: none may stay started behind the loss.
         for member in _execution_rows(conn, current):
             conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=? AND status='started'",

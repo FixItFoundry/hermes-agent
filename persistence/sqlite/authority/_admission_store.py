@@ -471,10 +471,11 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
 
 
 def recover_session_inputs(holder, *, epoch: int) -> int:
-    """Never replay started work. Live worker adoption is a separate explicit operation."""
+    """Never replay started work. Spare only the declared surviving worker for the same turn."""
     def write(conn):
         _epoch(conn, epoch)
-        from ..workers._runtime_workers import retire_stale_children
+        from ..workers._runtime_workers import retire_stale_children, transfer_detached_workers
+        transfer_detached_workers(conn, epoch)
         retire_stale_children(conn, epoch)
         conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
@@ -518,8 +519,12 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
             return _row(row)
         if type(generation) is not int or row['status'] != 'unknown' or row['generation'] != generation:
             raise AuthorityRefusal('stale_generation')
-        outcome = 'interrupted'
+        from ..workers._runtime_workers import detached_hold_for_admission
         members = [member for member in _execution_rows(conn, row) if member['status'] == 'unknown']
+        # The hold is keyed on the group's head: a sibling's id must not resolve the held group.
+        if any(detached_hold_for_admission(conn, member['admission_id']) is not None for member in members):
+            raise AuthorityRefusal('unknown_execution', detail='detached_worker_unverified')
+        outcome = 'interrupted'
         if _captured is not None and row['owner_epoch'] == epoch:
             outcome, stored = _captured
             if outcome not in ('completed', 'interrupted', 'failed'):

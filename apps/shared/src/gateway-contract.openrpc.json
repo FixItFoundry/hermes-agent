@@ -5824,6 +5824,18 @@
             ],
             "default": null,
             "title": "Risk"
+          },
+          "runs_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Runs On"
           }
         },
         "required": [
@@ -29446,6 +29458,18 @@
             ],
             "default": null,
             "title": "Tool Name"
+          },
+          "runs_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Runs On"
           }
         },
         "title": "PendingApproval",

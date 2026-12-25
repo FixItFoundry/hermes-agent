@@ -25,7 +25,7 @@ from agent.message_metadata import DATA_USE
 from agent.redact import redact_derived_text
 from hermes_time import safe_strftime
 from persistence import MessageId, RowVisibility
-from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
+from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow
 from persistence.conversation.search import SearchHit, SearchSort, SenderScope
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
 from tools.connectors.data_use import record_data_use
@@ -530,7 +530,7 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
     messages = transcript(limit=5)
     anchor_id = messages[0].id if messages else None
     view = None if anchor_id is None else _quiet(
-        lambda: persistence.messages.read_anchored_view(session_id, anchor_id, window=5, bookend=3), None,
+        lambda: persistence.messages.read_anchored_view(session_id, anchor_id, window=5, bookend=3, exclude_rewound=True), None,
         "get_anchored_view failed for title match %s/%s", session_id, anchor_id)
     if messages and view is None:
         messages = transcript()  # no view: messages_after is counted from the transcript itself
@@ -568,6 +568,27 @@ def _discover_payload(persistence, query: str, detail: str, results: list, **ext
 def _bookend(rows: tuple[MessageRecord, ...]) -> list[dict[str, Any]]:
     return [_shape_message(m, max_content_len=1200, derived=True) for m in rows
             if not (isinstance(m.content, str) and _is_compaction_summary(m.content))]
+
+
+#: Later prompts listed beside the first match, and the characters kept of each.
+_LATER_PROMPTS, _LATER_PROMPT_CHARS = 8, 300
+
+
+def _later_prompts(persistence, entry: dict[str, Any], current_session_id: str | None) -> dict[str, Any]:
+    """The prompts that follow a matched prompt in its session but lie past its window: "actually, 9090" need not
+    repeat the words that matched. The first one left out is named, to scroll on from. Only the matched session is
+    read, so a ``before`` bound on its start holds for them too."""
+    sid, shown = entry["session_id"], {m["id"] for m in (*entry["messages"], *entry["bookend_end"])}
+    later = persistence.messages.read_later_prompts(sid, entry["messages"][-1]["id"], limit=_LATER_PROMPTS + 1)
+    if current_session_id and any(m.visibility is RowVisibility.ACTIVE for m in later) and _anchor_in_live_context(
+            persistence, MessageStorageState(session_id=sid, visibility=RowVisibility.ACTIVE), sid, current_session_id):
+        later = tuple(m for m in later if m.visibility is not RowVisibility.ACTIVE)  # scroll refuses these ids
+    listed = [_shape_message(m, max_content_len=_LATER_PROMPT_CHARS, derived=True) for m in later[:_LATER_PROMPTS] if m.id not in shown]
+    out: dict[str, Any] = {"later_user_messages": [
+        {k: v for k, v in m.items() if k not in ("role", "timestamp")} for m in listed]} if listed else {}
+    if len(later) > _LATER_PROMPTS and later[-1].id not in shown:
+        out["later_user_messages_continue_at"] = later[-1].id
+    return out
 
 
 _SNIPPET_MARK_RE = re.compile(r">>>(.*?)<<<", re.DOTALL)
@@ -613,9 +634,11 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
     hit_sid, msg_id, full = hit.session_id or lineage_root, hit.message_id, result_detail == "full"
     try:
         # A compact result returns no bookends, so it does not read them.
-        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3 if full else 0)
+        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3 if full else 0, exclude_rewound=True)
     except Exception as e:
         logging.warning("get_anchored_view failed for %s/%s: %s", hit_sid, msg_id, e, exc_info=True)
+        return None
+    if not view.window:  # an undone message's archived copy, on a store without the uid index to filter it earlier
         return None
     # Hydrate when/title from the session that owns the hit — a long-lived gateway
     # lineage's root can be months older than the matched conversation (#103184).
@@ -650,12 +673,21 @@ def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan
     legs = [persistence.search.search_messages(
         query=query, role_filter=group, limit=scan_limit, offset=0, sort=order, fields=_DISCOVER_SEARCH_FIELDS,
         after_ts=after_ts, before_ts=before_ts, **narrow) for group in groups]
-    if order is SearchSort.RELEVANCE:
-        merged = (hit for pair in zip_longest(*legs) for hit in pair if hit is not None)
-    else:
-        merged = heapq.merge(*legs, key=lambda hit: (hit.timestamp or 0.0, hit.message_id),
-                             reverse=order is SearchSort.NEWEST)
-    return list(islice(merged, scan_limit))
+
+    def _merge(legs) -> list[SearchHit]:
+        if order is SearchSort.RELEVANCE:
+            merged = (hit for pair in zip_longest(*legs) for hit in pair if hit is not None)
+        else:
+            merged = heapq.merge(*legs, key=lambda hit: (hit.timestamp or 0.0, hit.message_id),
+                                 reverse=order is SearchSort.NEWEST)
+        return list(islice(merged, scan_limit))
+    if isinstance(owners := narrow.get("compacted_in_session"), list):  # one page per session, joined in order
+        pages = {sid: [[] for _ in legs] for sid in owners}
+        for i, leg in enumerate(legs):
+            for hit in leg:
+                pages[hit.session_id][i].append(hit)
+        return [hit for page in pages.values() for hit in _merge(page)]
+    return _merge(legs)
 
 
 def _question_retry(query: str, roles: Optional[list[str]]) -> str | None:
@@ -752,8 +784,14 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact")
+        first = not results
+        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or first else "compact")
         if entry is not None:
+            # A window with fewer than its 5 rows after the match reached the session's end. A sender-scoped search must
+            # not list other senders' prompts.
+            if first and hit.role == "user" and not sort and scope is None and entry["messages_after"] >= 5:
+                entry.update(_quiet(lambda entry=entry: _later_prompts(persistence, entry, current_session_id), {},
+                                    "later prompts failed for %s", hit.message_id))
             results.append(entry)
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], link_profile)
@@ -808,11 +846,9 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
     # The default visibility hides a demoted tool result's superseded original (its full text), so a
     # compression continuation or another caller would lose it: add each other session's left-live rows.
     seen_ids = {r.message_id for r in (*own, *raw_results)}
-    for sid in others if len(own) < limit else ():
-        archived = _quiet(lambda sid=sid: _search(limit, compacted_in_session=sid), (),
-                          "left-live search failed for %s", sid)
-        raw_results = (*raw_results, *(r for r in archived if r.message_id not in seen_ids))
-        seen_ids.update(r.message_id for r in archived)
+    archived = _quiet(lambda: _search(limit, compacted_in_session=others), (), "left-live search failed for %s",
+                      session_id) if others and len(own) < limit else ()
+    raw_results = (*raw_results, *(r for r in archived if r.message_id not in seen_ids))
     if sort in ("newest", "oldest"):  # the added originals join the date order before `limit` applies
         raw_results = sorted(raw_results, key=lambda hit: (hit.timestamp or 0.0, hit.message_id), reverse=sort == "newest")
     hits, live_skipped = list(own), 0
@@ -1006,17 +1042,12 @@ def _snap_to_nearest(persistence, session_id: str, anchor: int, window: int, cur
     Message ids are global and increasing, so a guessed id between two of this session's ids (models
     pick one to reach the middle of a truncated read) still names a position: scroll there instead of
     failing and inviting another guess. The snapped row passes the same live-context guard."""
-    def _first(request):
-        rows = persistence.messages.read_transcript(session_id, request)
-        return rows[0].id if rows else None
-    nearest = _quiet(lambda: _first(TranscriptRead(view=TranscriptView.ALL, after_id=MessageId(anchor), limit=1)), None,
-                     "nearest-anchor lookup failed for %s", session_id) or _quiet(
-        lambda: _first(TranscriptRead(view=TranscriptView.ALL, latest=True, limit=1)), None,
-        "nearest-anchor lookup failed for %s", session_id)
+    nearest = _quiet(lambda: persistence.messages.nearest_recall_id(session_id, MessageId(anchor)), None,
+                     "nearest-anchor lookup failed for %s", session_id)
     if not nearest or (current_session_id and _anchor_in_live_context(
             persistence, _get_message_storage_state(persistence, nearest), session_id, current_session_id)):
         return None
-    view = _quiet(lambda: persistence.messages.read_around(session_id, nearest, window=window), None,
+    view = _quiet(lambda: persistence.messages.read_around(session_id, nearest, window=window, exclude_rewound=True), None,
                   "nearest-anchor get_messages_around failed for %s", session_id)
     return (nearest, view) if view and view.window else None
 
@@ -1037,7 +1068,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     session_meta = _get_session_meta(persistence, session_id)
     if not session_meta or not _in_scope(persistence, scope, session_id, session_meta):
         return tool_error(f"session_id not found: {session_id}", success=False)
-    view, err = _loud(lambda: persistence.messages.read_around(session_id, around_message_id, window=window),
+    view, err = _loud(lambda: persistence.messages.read_around(session_id, around_message_id, window=window, exclude_rewound=True),
                       "get_messages_around failed: %s", "failed to load messages")
     if err:
         return err
@@ -1047,9 +1078,9 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
         # Lineage rebind: the caller paired a parent session_id with a message id
         # living in a descendant — serve the owner's window transparently.
         rebind_view = _same_lineage(persistence, session_id, owning) and _in_scope(persistence, scope, owning) and _quiet(
-            lambda: persistence.messages.read_around(owning, around_message_id, window=window),
+            lambda: persistence.messages.read_around(owning, around_message_id, window=window, exclude_rewound=True),
             None, "rebind get_messages_around failed: %s", with_exc=True)
-        if rebind_view and rebind_view.window:
+        if rebind_view:  # an undone id empties the window: the nearest-message fallback then runs in its owner
             extra["warning"] = (f"around_message_id {around_message_id} lives in {owning} "
                                 f"(child of {session_id}); rebound transparently")
             view, messages, session_id = rebind_view, rebind_view.window, owning

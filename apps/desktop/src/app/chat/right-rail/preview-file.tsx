@@ -32,6 +32,7 @@ import {
   desktopGitRoot,
   isReadFileErrorResult,
   readDesktopFileText,
+  type TextFileSource,
   writeDesktopFileText
 } from '@/lib/desktop-fs'
 import { ExternalLink } from '@/lib/external-link'
@@ -187,7 +188,11 @@ interface LocalPreviewState {
    *  the explicit tombstone and prunes the tab from future restores. */
   missing?: boolean
   text?: string
+  /** The read `text` came from; a save needs it to keep the file's line endings. */
+  source?: TextFileSource
   loading: boolean
+  /** Some bytes are not UTF-8: they were read as U+FFFD, and writing `text` back would destroy them. */
+  lossy?: boolean
   truncated?: boolean
 }
 
@@ -805,8 +810,9 @@ async function runCoordinatedFileSave(options: {
   saveScopeChangedMessage: string
   saveTarget: PreviewTarget
   sessionId?: string
+  source?: TextFileSource
 }): Promise<{ kind: 'conflict' } | { kind: 'saved'; writtenDraft: string }> {
-  const { baseline, draftRef, filePath, filePathRef, force, saveScope, saveScopeChangedMessage, saveTarget, sessionId } =
+  const { baseline, draftRef, filePath, filePathRef, force, saveScope, saveScopeChangedMessage, saveTarget, sessionId, source } =
     options
   const saveRouteKey = desktopFsRequestRouteKey({ sessionScope: { sessionId } })
   const startFileRenameSeq = getFileRenameSeq()
@@ -863,7 +869,7 @@ async function runCoordinatedFileSave(options: {
     // Sample the live draft immediately before writing so keystrokes typed
     // during a slow conflict read are included in the saved bytes.
     const writtenDraft = draftRef.current
-    await writeDesktopFileText(filePath, writtenDraft, { sessionId })
+    await writeDesktopFileText(filePath, writtenDraft, { sessionId }, source)
     requirePathUnchanged()
 
     return { kind: 'saved', writtenDraft }
@@ -973,8 +979,28 @@ function FilePreviewWarning({ target, state, onSelectRendered, showSource }: {
   )
 }
 
+// A file can also hold U+FFFD itself. Its text then still encodes to the size on disk.
+function lostBytes({ byteSize, text }: { byteSize?: number; text: string }): boolean {
+  return text.includes('\uFFFD') && new TextEncoder().encode(text).length !== byteSize
+}
+
+/** Says why the pane does not offer the file as it is on disk. */
+function PreviewNotice({ lossy, truncated }: Pick<LocalPreviewState, 'lossy' | 'truncated'>) {
+  const { t } = useI18n()
+
+  if (!lossy && !truncated) {
+    return null
+  }
+
+  return (
+    <div className="border-b border-border/60 bg-muted/35 px-3 py-1.5 text-[0.68rem] text-muted-foreground">
+      {truncated ? t.preview.truncated : t.preview.notUtf8}
+    </div>
+  )
+}
+
 // Editing is only offered for whole, readable text within the save cap (8 MB) —
-// never images, binaries, or files whose tail was truncated.
+// never images, binaries, files whose tail was truncated, or files that are not UTF-8.
 function canEditTextPreview(isText: boolean, isImage: boolean, blockedByTarget: boolean | undefined, state: LocalPreviewState) {
   return (
     isText &&
@@ -983,6 +1009,7 @@ function canEditTextPreview(isText: boolean, isImage: boolean, blockedByTarget: 
     state.text !== undefined &&
     !state.truncated &&
     !state.binary &&
+    !state.lossy &&
     (state.byteSize ?? 0) <= TEXT_PREVIEW_MAX_BYTES
   )
 }
@@ -1001,6 +1028,8 @@ function buildTextPreviewState(
       byteSize: result.byteSize,
       language: result.language || fallbackLanguage || 'text',
       loading: false,
+      lossy: !result.binary && !result.truncated && lostBytes(result),
+      source: { exactWrites: result.exactWrites, path: result.path },
       text: shouldBlock ? undefined : result.text,
       truncated: result.truncated
     }
@@ -1332,7 +1361,8 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
         saveScope: editorScopeRef.current,
         saveScopeChangedMessage: t.preview.saveScopeChanged,
         saveTarget: target,
-        sessionId
+        sessionId,
+        source: state.source
       })
 
       if (outcome.kind === 'conflict') {
@@ -1505,11 +1535,7 @@ export function LocalFilePreview({ autoReloadKey = 0, initialSource = false, onC
         }}
         ref={readViewRef}
       >
-        {state.truncated && (
-          <div className="border-b border-border/60 bg-muted/35 px-3 py-1.5 text-[0.68rem] text-muted-foreground">
-            {t.preview.truncated}
-          </div>
-        )}
+        <PreviewNotice lossy={state.lossy} truncated={state.truncated} />
         <PreviewModeSwitcher
           active={mode}
           modes={modes}

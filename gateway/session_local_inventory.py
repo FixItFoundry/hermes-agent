@@ -264,8 +264,8 @@ def session_inventory(authority, policy, agent, cwd):
         tools_resolved = False
         config = policy.config(authority, secrets=False) if policy is not None else {}
         if agent is not None:
-            from agent.voice_turn_route import session_runtime_view
-            info["provider"] = _session_provider(session_runtime_view(agent), config if policy is not None else None)
+            from agent.voice_turn_route import next_turn_view
+            info["provider"] = _session_provider(next_turn_view(agent), config if policy is not None else None)
             info["tools"] = _grouped(getattr(agent, "tools", None))
             tools_resolved = True
             info["system_prompt"] = getattr(agent, "_cached_system_prompt", "") or ""
@@ -410,8 +410,8 @@ def agent_inventory(agent) -> dict:
     length. Cheap attribute reads, safe on the agent thread at turn end."""
     info: dict = {}
     with contextlib.suppress(Exception):
-        from agent.voice_turn_route import session_runtime_view
-        info["provider"] = _session_provider(session_runtime_view(agent))
+        from agent.voice_turn_route import next_turn_view
+        info["provider"] = _session_provider(next_turn_view(agent))
     with contextlib.suppress(Exception):
         info["tools"] = _grouped(getattr(agent, "tools", None))
     info["system_prompt"] = getattr(agent, "_cached_system_prompt", "") or ""

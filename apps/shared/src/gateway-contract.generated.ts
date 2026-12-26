@@ -581,7 +581,7 @@ export interface ProjectRef {
   name: string
   primary_path?: string | null
 }
-/** ``tui_gateway/server.py::_get_usage`` + ``agent/context_breakdown.py::context_usage_fields``. */
+/** ``tui_gateway/server.py::_get_usage`` + ``agent/compaction/context_breakdown.py::context_usage_fields``. */
 export interface Usage {
   model?: string
   input?: number
@@ -2250,9 +2250,17 @@ export interface UserDeviceDescriptor {
   temp_dir: string
   computer_use?: boolean
   app_version?: string
+  hardware?: UserDeviceHardware | null
   off_profiles?: string[]
   on_profiles?: string[] | null
   connection_id?: string
+}
+/** What the user's computer can take on, so the agent can pick a machine for a job. A value the app could not read is left out. */
+export interface UserDeviceHardware {
+  cpu?: string
+  cores?: number
+  memory_gb?: number
+  gpus?: string[]
 }
 /** The Desktop's "Execution on this computer" setting is Off: only the install and optional connection ids, never the machine's facts (hostname, user, home, OS). It withdraws the device from a session that already had it (its calls get the turned-off error, its tools and prompt stay) and never gives it to one that did not. ``device: null`` still means Off for a connection that declared before. */
 export interface UserDeviceOff {
@@ -2271,6 +2279,7 @@ export interface ClientCapabilitiesResult {
   device_bridge_profiles?: boolean
   device_bridge_connections?: boolean
   device_bridge_allowlist?: boolean
+  device_bridge_hardware?: boolean
 }
 export interface ClientActivityParams {
   sessions: string[]
@@ -4085,7 +4094,7 @@ export interface SessionContextBreakdownParams {
   session_id: string
   profile?: string | null
 }
-/** ``agent.context_breakdown.compute_session_context_breakdown`` (empty categories before the agent builds) plus the per-file context manifest (empty until the agent exists). */
+/** ``agent.compaction.context_breakdown.compute_session_context_breakdown`` (empty categories before the agent builds) plus the per-file context manifest (empty until the agent exists). */
 export interface SessionContextBreakdownResult {
   categories: ContextCategory[]
   context_max: number

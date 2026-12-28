@@ -39,7 +39,8 @@ import {
   drawerShowsTab,
   ownerIdentity,
   type PreviewOwner,
-  setPendingRuntime
+  setPendingRuntime,
+  tabsOnSameMachine
 } from './preview-ownership'
 import { normalizeProfileKey } from './profile'
 import {
@@ -125,6 +126,8 @@ export interface PreviewTab {
    *  workspace. Everything else is visible only in the session that owns it.
    *  Always written by this build, so a missing flag marks a legacy row. */
   pinned?: boolean
+  /** The group chat whose bot opened the tab (`roomPageOwner`): no other chat's agent may use it. */
+  room?: string
 }
 
 const TABS_STORAGE_KEY = 'hermes.desktop.previewTabs.v2'
@@ -1515,7 +1518,9 @@ export function openPreview(
   profile?: null | string,
   /** Explicit gateway connection owning `runtimeId` (e.g. a pooled background tile
    *  whose stored session id has not bound yet). */
-  ownerConnectionId?: null | string
+  ownerConnectionId?: null | string,
+  /** Pin the tab, so a file of another chat shows in the one on screen. */
+  pin = false
 ) {
   // Stamp the tip, not an alias: the alias map is memory-only, so a tab
   // stamped with a rotated-away id would be orphaned by the next relaunch.
@@ -1528,18 +1533,14 @@ export function openPreview(
   // Reuse never crosses runtimes: with no stored id yet, the runtime decides
   // which ownerless tabs are this opener's (its own pending ones, or the
   // draft's when it is the draft on screen).
-  const visible = bucketTabsFor(
-    current,
-    ownerIdentity({ ownOnly, profile, runtimeId: owner === null ? runtimeId : null, sessionId: owner }),
-    viewKey,
-    viewKey
-  )
+  const who = ownerIdentity({ ownOnly, profile, runtimeId: owner === null ? runtimeId : null, sessionId: owner })
+  const visible = bucketTabsFor(current, who, viewKey, viewKey)
 
   const existing =
     target.kind === 'url'
       ? browserTabFor(visible, offscreen ? offscreenFrontTabId(owner) : $rightRailActiveTabId.get())
       : target.kind === 'file'
-        ? fileTabFor(visible, target)
+        ? fileTabFor(tabsOnSameMachine(visible, owner ?? agentRuntimeId), target)
         : current.find(tab => tab.id === previewTabId(target))
 
   const id =
@@ -1557,7 +1558,8 @@ export function openPreview(
     ...(tabConnectionId ? { connectionId: tabConnectionId } : {}),
     ...trackedPreviewTabMeta(existing, tabConnectionId),
     id,
-    pinned: Boolean(existing?.pinned),
+    pinned: pin || Boolean(existing?.pinned),
+    ...(who.room && { room: who.room }),
     // An artifact is one tab per artifact; opening it from another session
     // re-owns it, or the session that just asked for it would not see it.
     sessionId: (existing?.pinned ? existing.sessionId : owner) ?? undefined,
@@ -1570,7 +1572,7 @@ export function openPreview(
   // (a tile's tab, a hidden session) never open someone else's side.
   if (
     !offscreen &&
-    (Boolean(existing?.pinned) || owner === focusedOwner) &&
+    (tab.pinned || owner === focusedOwner) &&
     $portalShell.get() &&
     !$narrowViewport.get()
   ) {

@@ -546,6 +546,7 @@ import {
 import {
   createQuickEntryShortcut,
   createQuickEntrySubmitRelay,
+  parseQuickEntrySettingsPatch,
   parseQuickEntrySubmit,
   quickEntryWindowBounds,
   sanitizeQuickEntrySettings
@@ -14878,7 +14879,7 @@ ipcMain.handle('hermes:ambient:claim', (_event: IpcMainInvokeEvent, key: unknown
 
 const nativeNotifications = registerNativeNotifications({
   getMainWindow: (): BrowserWindow | null => mainWindow,
-  focusWindow
+  focusWindow: activateWindow
 })
 
 // Data-URL file load cap (composer attach + local previews). Main owns the
@@ -15426,14 +15427,13 @@ ipcMain.handle('hermes:quick-entry:settings:get', async () => {
 
 ipcMain.handle('hermes:quick-entry:settings:set', async (_event, patch) => {
   const current = readQuickEntrySettings()
+  const next = parseQuickEntrySettingsPatch(current, patch)
 
-  const next = sanitizeQuickEntrySettings({
-    enabled: patch?.enabled === undefined ? current.enabled : patch.enabled === true,
-    shortcut: typeof patch?.shortcut === 'string' && patch.shortcut.trim() ? patch.shortcut : current.shortcut
-  })
+  if (!next) {
+    return { ...quickEntryShortcut.current(), enabled: current.enabled, error: 'invalid' }
+  }
 
   writeQuickEntrySettings(next)
-
   return applyQuickEntrySettings(next)
 })
 
@@ -15485,7 +15485,7 @@ ipcMain.handle('hermes:quick-entry:submit', async (event, payload) => {
   })
 })
 
-const windowPicker = installQuickEntryWindowPicker(sender => !!quickEntryWindow?.isVisible() && sender === quickEntryWindow.webContents, writeComposerImage)
+const windowPicker = installQuickEntryWindowPicker(sender => !!quickEntryWindow?.isVisible() && sender === quickEntryWindow.webContents, writeComposerImage, rememberLog)
 
 // Main cannot invoke the primary renderer, so the primary returns by id. Stale
 // or duplicate acknowledgements are intentionally ignored (#85590).
@@ -16263,6 +16263,12 @@ function handleDeepLink(url) {
     return
   }
 
+  url = nativeNotifications.followLaunchLink(url)
+
+  if (url === null) {
+    return rememberLog('[deeplink] notification click handled')
+  }
+
   if (handleLaunchDeepLink(url, DEEPLINK_SCHEMES, launchTarget())) {
     return rememberLog('[deeplink] launch link handled (content ignored)')
   }
@@ -16313,17 +16319,8 @@ function handleDeepLink(url) {
   // pane from the main process.
   if (kind === 'close-preview') {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore()
-      }
-
-      // #130810: a tray-hidden primary reports invisible but not minimized;
-      // without an explicit show the focus below lands on a hidden window.
-      if (!mainWindow.isVisible()) {
-        mainWindow.show()
-      }
-
-      mainWindow.focus()
+      // #130810: also un-hides a tray-hidden primary.
+      activateWindow(mainWindow)
 
       if (mainWindow.isFullScreen()) {
         mainWindow.setFullScreen(false)
